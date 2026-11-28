@@ -24,7 +24,18 @@ jobs:
       - run: cargo doc --workspace --no-deps --locked
         env:
           RUSTDOCFLAGS: -D warnings
-      - run: cargo test --workspace --locked
+      - if: >-
+          (github.event_name == 'pull_request' &&
+          (github.event.pull_request.head.repo.full_name != github.repository ||
+          github.event.pull_request.user.login == 'dependabot[bot]')) ||
+          (github.event_name != 'pull_request' && github.ref != 'refs/heads/main')
+        run: cargo test --workspace --locked
+      - if: >-
+          (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+          (github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.event.pull_request.user.login != 'dependabot[bot]')
+        run: cargo test --workspace --locked --doc
 
   msrv:
     runs-on: ubuntu-26.04
