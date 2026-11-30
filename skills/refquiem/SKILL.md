@@ -55,6 +55,8 @@ A `--base` scan also reports, under `changed` in JSON, each item whose definitio
 
 An enum that only gained variants, a struct that only gained named fields, or a trait that only gained items, reports a mention only when its section also names one of its members, as text enumerating them may now be incomplete. A section is the text between two headings of a doc comment or Markdown file, or one plain comment. Every existing member must keep its definition, and the item its generics, bounds and counted attributes. Variants and fields must also keep their order, while a trait item counts as an addition wherever it was inserted. A member added before an existing one counts as an addition only when code cannot observe the move, so never for an enum with a `repr`, an explicit discriminant or no variant holding fields, nor for a struct with a `repr`.
 
+A field change a mention cannot see leaves its struct unchanged for that mention. In Rust, a field counts only where its visibility reaches the mention's module. Markdown belongs to no module, so a change to a field without `pub` counts there only when the section also names one of the struct's fields, its removed ones included.
+
 Reread each mention against the new definition and rewrite what no longer holds.
 
 ```toml

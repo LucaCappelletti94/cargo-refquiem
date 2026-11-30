@@ -54,14 +54,16 @@ struct Slot {
 pub(crate) enum Seen<'c> {
     /// Nothing, as every member the range added, changed, moved or removed is out of reach.
     Nothing,
-    /// Members added beside the ones it reaches, which text describes only beside a member
-    /// it reaches at head, those [`Members`] yields.
-    Grown(Members<'c>),
+    /// A change text describes only beside the name of a member it reaches at either end of
+    /// the range, those [`Members`] yields. Members added beside the ones it reaches make one,
+    /// and so does a change to members no `pub` reaches for text outside every module.
+    Beside(Members<'c>),
     /// A change to the item it reaches.
     Changed,
 }
 
-/// The names of the members of a [`Framed`] item at head that a module reaches.
+/// The names of the members of a [`Framed`] item at either end of the range that a module
+/// reaches.
 pub(crate) struct Members<'c> {
     framed: &'c Framed,
     slots: std::slice::Iter<'c, Slot>,
@@ -74,7 +76,7 @@ impl Iterator for Members<'_> {
     fn next(&mut self) -> Option<Sym> {
         let (framed, module) = (self.framed, self.module);
         self.slots
-            .find(|slot| slot.now.is_some() && framed.reaches(slot, module))
+            .find(|slot| framed.reaches(slot, module))
             .map(|slot| slot.name)
     }
 }
@@ -94,6 +96,16 @@ impl Framed {
             };
             module.starts_with(&self.declaring[..shared])
         })
+    }
+}
+
+impl Slot {
+    /// Whether no `pub` reaches it at either end of the range.
+    fn is_hidden(&self) -> bool {
+        [self.then, self.now]
+            .into_iter()
+            .flatten()
+            .all(|member| member.reach != Reach::Owner)
     }
 }
 
@@ -199,18 +211,21 @@ impl Changed {
     }
 
     /// What text in `module`, `None` outside every module, sees of the change to `item`.
+    ///
+    /// Text outside every module, such as Markdown, may describe members no `pub` reaches, so
+    /// a change to them counts only where it names a member, as an added member does.
     pub(crate) fn seen<'c>(&'c self, item: PathId, module: Option<&'c [Sym]>) -> Seen<'c> {
         let Some(framed) = self.framed.get(&item) else {
             return Seen::Changed;
         };
-        let mut added = false;
+        let mut beside = false;
         let mut last = 0;
         for slot in &framed.members {
             if !framed.reaches(slot, module) {
                 continue;
             }
             match (slot.then, slot.now) {
-                (None, Some(_)) => added = true,
+                (None, Some(_)) => beside = true,
                 (Some(then), Some(now))
                     if then.shape == now.shape
                         && (!framed.ordered
@@ -220,13 +235,14 @@ impl Changed {
                 {
                     last = now.place;
                 }
+                _ if module.is_none() && slot.is_hidden() => beside = true,
                 _ => return Seen::Changed,
             }
         }
-        if !added {
+        if !beside {
             return Seen::Nothing;
         }
-        Seen::Grown(Members {
+        Seen::Beside(Members {
             framed,
             slots: framed.members.iter(),
             module,

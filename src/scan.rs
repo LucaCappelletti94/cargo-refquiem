@@ -1147,7 +1147,7 @@ fn find_mentions(
                 && let Some(item) = matcher.changed(changed, path, is_rust, module)
                 && match changed.seen(item, module) {
                     Seen::Nothing => false,
-                    Seen::Grown(mut members) => sections
+                    Seen::Beside(mut members) => sections
                         .names_at(path.start)
                         .is_some_and(|names| members.any(|member| names.contains(&member))),
                     Seen::Changed => true,
