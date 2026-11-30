@@ -708,6 +708,73 @@ fn a_field_hidden_from_a_mentions_module_leaves_the_definition_unchanged_there()
     }
 }
 
+/// What the scan reports of `Target` itself in a guide naming it alone, beside its private
+/// `shapes`, beside its public `binding`, and beside the word shapes in prose, after `Target`
+/// goes from `fields` to `now`.
+fn guided_target(fields: &str, now: &str) -> Vec<(String, String, usize)> {
+    let target = |fields: &str| format!("pub struct Target {{\n{fields}}}\n");
+    let repo = Repo::new();
+    repo.write("src/lib.rs", "pub mod target;\n\npub use target::Target;\n");
+    repo.write("src/target.rs", &target(fields));
+    repo.write(
+        "docs/guide.md",
+        "# Writes\n\n[`fixture::Target`] binds the caller.\n\n\
+         ## Cache\n\nA [`fixture::Target`] keeps its `shapes`.\n\n\
+         ## Binding\n\nA [`fixture::Target`] reads its `binding`.\n\n\
+         ## Prose\n\nA [`fixture::Target`] keeps its shapes.\n",
+    );
+    let base = repo.commit("target");
+    repo.write("src/target.rs", &target(now));
+    repo.commit(now);
+    let mut reported = lines(&scan(&repo, &base));
+    reported.retain(|(path, _, _)| path == "fixture::target::Target");
+    reported
+}
+
+#[test]
+fn markdown_counts_a_change_to_a_field_no_pub_reaches_only_beside_a_field_name() {
+    let binding = "    pub binding: u8,\n";
+    let guide = |line| {
+        (
+            "fixture::target::Target".to_owned(),
+            "docs/guide.md".to_owned(),
+            line,
+        )
+    };
+    let beside = [guide(7), guide(11)];
+    for (fields, now) in [
+        (format!("    shapes: u16,\n{binding}"), binding.to_owned()),
+        (
+            format!("    shapes: u16,\n{binding}"),
+            format!("    shapes: u32,\n{binding}"),
+        ),
+        (
+            format!("    pub(crate) shapes: u16,\n{binding}"),
+            binding.to_owned(),
+        ),
+        (binding.to_owned(), format!("    shapes: u16,\n{binding}")),
+    ] {
+        assert_eq!(
+            guided_target(&fields, &now),
+            beside,
+            "{fields:?} to {now:?}"
+        );
+    }
+    let every = [guide(3), guide(7), guide(11), guide(15)];
+    for (fields, now) in [
+        (
+            format!("    shapes: u16,\n{binding}"),
+            "    shapes: u16,\n".to_owned(),
+        ),
+        (
+            format!("    shapes: u16,\n{binding}"),
+            "    shapes: u16,\n    pub binding: u16,\n".to_owned(),
+        ),
+    ] {
+        assert_eq!(guided_target(&fields, &now), every, "{fields:?} to {now:?}");
+    }
+}
+
 #[test]
 fn a_compiled_doctest_naming_a_changed_item_is_left_to_rustdoc() {
     let (repo, _) = protocol();
