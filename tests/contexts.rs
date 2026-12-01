@@ -334,6 +334,75 @@ pub fn uses() {}
 }
 
 #[test]
+fn a_compiled_example_reads_imports_through_earlier_imports_and_skips_globs() {
+    let repo = Repo::new();
+    repo.write(
+        "src/lib.rs",
+        "pub enum Step {\n    Function(u8),\n}\npub mod prelude {\n    pub use crate::Step;\n}\n",
+    );
+    repo.commit("start");
+    repo.write(
+        "src/lib.rs",
+        "/// ```
+/// fn step() -> impl Sized + use<> {}
+/// use other::prelude;
+/// use prelude::Step;
+/// use other::fixture;
+/// let step = Step::Function(::fixture::Step::Function(1));
+/// ```
+///
+/// ```
+/// use fixture::prelude::*;
+/// use fixture::prelude::{self};
+/// use fixture::Step as _;
+/// let steps = (Step::Function(1), prelude::Step::Function(1));
+/// ```
+pub fn uses() {}
+pub mod prelude {}
+",
+    );
+    repo.commit("drop the local Step");
+
+    assert_eq!(
+        found(&repo),
+        [
+            mention(
+                "fixture::Step::Function",
+                ItemKind::Variant,
+                "src/lib.rs",
+                6,
+                31,
+                "::fixture::Step::Function"
+            ),
+            mention(
+                "fixture::Step",
+                ItemKind::Enum,
+                "src/lib.rs",
+                12,
+                9,
+                "fixture::Step"
+            ),
+            mention(
+                "fixture::Step::Function",
+                ItemKind::Variant,
+                "src/lib.rs",
+                13,
+                18,
+                "Step::Function"
+            ),
+            mention(
+                "fixture::prelude::Step::Function",
+                ItemKind::Variant,
+                "src/lib.rs",
+                13,
+                37,
+                "prelude::Step::Function"
+            ),
+        ]
+    );
+}
+
+#[test]
 fn uncompiled_code_blocks_only_count_paths_naming_a_workspace_crate() {
     let repo = Repo::new();
     repo.vendor(

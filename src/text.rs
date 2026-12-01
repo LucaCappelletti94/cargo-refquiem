@@ -969,12 +969,10 @@ fn imports(block: Tokens<'_>) -> HashMap<String, Vec<String>> {
         if kind != TokenKind::Ident || block.text(i) != "use" {
             continue;
         }
-        let Some(&(_, end, _)) = block.tokens[i..]
+        let end = block.tokens[i..]
             .iter()
             .find(|token| token.2 == TokenKind::Semi)
-        else {
-            break;
-        };
+            .map_or(block.code.len(), |token| token.1);
         if let Ok(item) = syn::parse_str::<syn::ItemUse>(&block.code[start..end]) {
             use_tree(&item.tree, &mut Vec::new(), &mut imports);
         }
@@ -1016,10 +1014,8 @@ fn use_tree(
     if ident != "self" {
         source.push(ident);
     }
-    let Some(name) = alias.or_else(|| source.last().cloned()) else {
-        return;
-    };
-    if name != "_" && source.len() >= 2 {
+    let name = alias.or_else(|| source.last().cloned());
+    if let Some(name) = name.filter(|name| name != "_" && source.len() >= 2) {
         imports.insert(name, source);
     }
 }
