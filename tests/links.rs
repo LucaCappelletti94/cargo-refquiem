@@ -238,6 +238,36 @@ fn a_reference_label_whose_definition_is_a_url_names_nothing() {
 }
 
 #[test]
+fn a_reference_label_names_only_what_its_definition_names() {
+    let repo = Repo::new();
+    repo.write("src/lib.rs", "pub enum Step {\n    Function(u8),\n}\n");
+    repo.commit("start");
+    repo.write(
+        "src/lib.rs",
+        "/// Lists [`Step`] and [Step][] the way [`Step::Function`] does.
+///
+/// [`Step`]: other::Step
+/// [Step]: other::Step
+/// [`Step::Function`]: crate::Step::Function
+pub fn uses() {}
+",
+    );
+    repo.commit("drop the local Step");
+
+    assert_eq!(
+        found(&repo),
+        [mention(
+            "fixture::Step::Function",
+            ItemKind::Variant,
+            "src/lib.rs",
+            5,
+            25,
+            "crate::Step::Function"
+        )]
+    );
+}
+
+#[test]
 fn a_code_span_after_a_backticked_link_label_is_scanned() {
     let repo = Repo::new();
     repo.write("src/lib.rs", "pub struct Kept;\npub struct Gone;\n");

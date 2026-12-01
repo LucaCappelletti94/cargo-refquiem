@@ -16,7 +16,7 @@ mod vendor;
 use common::{PACKAGE, Repo};
 use context::context;
 use found_by_path::found_by_path;
-use found_kinds::mention;
+use found_kinds::{found, mention};
 use refquiem::{Context, ItemKind, Kind, Source};
 
 const BEFORE: &str =
@@ -283,6 +283,123 @@ fn compile_fail_and_commented_fences_are_compiled_code_blocks() {
     let compiled = context(Source::DocComment, Kind::CodeBlock { compiled: true });
     let uncompiled = context(Source::DocComment, Kind::CodeBlock { compiled: false });
     assert_eq!(got, [compiled, compiled, uncompiled]);
+}
+
+#[test]
+fn a_compiled_example_reads_a_path_through_its_own_imports() {
+    let repo = Repo::new();
+    repo.write(
+        "src/lib.rs",
+        "pub enum Step {\n    Function(u8),\n}\npub struct Form;\n",
+    );
+    repo.commit("start");
+    repo.write(
+        "src/lib.rs",
+        "/// ```
+/// use other::{Step, Shape as Form};
+/// let step = Step::Function(1);
+/// let form: Form = Form;
+/// ```
+///
+/// ```
+/// use fixture::Step;
+/// let step = Step::Function(1);
+/// ```
+pub fn uses() {}
+",
+    );
+    repo.commit("drop the local Step and Form");
+
+    assert_eq!(
+        found(&repo),
+        [
+            mention(
+                "fixture::Step",
+                ItemKind::Enum,
+                "src/lib.rs",
+                8,
+                9,
+                "fixture::Step"
+            ),
+            mention(
+                "fixture::Step::Function",
+                ItemKind::Variant,
+                "src/lib.rs",
+                9,
+                16,
+                "Step::Function"
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_compiled_example_reads_imports_through_earlier_imports_and_skips_globs() {
+    let repo = Repo::new();
+    repo.write(
+        "src/lib.rs",
+        "pub enum Step {\n    Function(u8),\n}\npub mod prelude {\n    pub use crate::Step;\n}\n",
+    );
+    repo.commit("start");
+    repo.write(
+        "src/lib.rs",
+        "/// ```
+/// fn step() -> impl Sized + use<> {}
+/// use other::prelude;
+/// use prelude::Step;
+/// use other::fixture;
+/// let step = Step::Function(::fixture::Step::Function(1));
+/// ```
+///
+/// ```
+/// use fixture::prelude::*;
+/// use fixture::prelude::{self};
+/// use fixture::Step as _;
+/// let steps = (Step::Function(1), prelude::Step::Function(1));
+/// ```
+pub fn uses() {}
+pub mod prelude {}
+",
+    );
+    repo.commit("drop the local Step");
+
+    assert_eq!(
+        found(&repo),
+        [
+            mention(
+                "fixture::Step::Function",
+                ItemKind::Variant,
+                "src/lib.rs",
+                6,
+                31,
+                "::fixture::Step::Function"
+            ),
+            mention(
+                "fixture::Step",
+                ItemKind::Enum,
+                "src/lib.rs",
+                12,
+                9,
+                "fixture::Step"
+            ),
+            mention(
+                "fixture::Step::Function",
+                ItemKind::Variant,
+                "src/lib.rs",
+                13,
+                18,
+                "Step::Function"
+            ),
+            mention(
+                "fixture::prelude::Step::Function",
+                ItemKind::Variant,
+                "src/lib.rs",
+                13,
+                37,
+                "prelude::Step::Function"
+            ),
+        ]
+    );
 }
 
 #[test]
