@@ -38,6 +38,9 @@ pub(crate) struct Index {
     /// The crates defining the workspace procedural macros each struct, enum or union applies
     /// through a derive or an attribute.
     pub(crate) applied: HashMap<PathId, Vec<Sym>>,
+    /// At head, the string literals of the impl blocks of each type with a hand-written
+    /// `Serialize` or `Deserialize` impl, by the type's path.
+    pub(crate) written_by_hand: HashMap<Box<[Sym]>, HashSet<Sym>>,
     /// The signature of every function, method and trait method, as the parser records it.
     pub(crate) signatures: HashMap<PathId, Rc<str>>,
     /// What each declared item says, merged over the declarations of one path.
@@ -92,6 +95,8 @@ struct Contribution {
     quoted: Vec<Sym>,
     applied: Vec<(PathId, Vec<Sym>)>,
     proc_macros: Vec<Sym>,
+    /// The string literals of the workspace's impl blocks whose self type resolves.
+    literals: Vec<ImplLiterals>,
     signatures: Vec<(PathId, Rc<str>)>,
     definitions: Vec<(PathId, ItemDefinition)>,
     failure: Option<String>,
@@ -117,6 +122,16 @@ struct Implemented {
     module: Vec<Sym>,
     source: Vec<Sym>,
     members: Vec<PathId>,
+}
+
+/// The string literals of one impl block.
+struct ImplLiterals {
+    /// The resolved path of its self type.
+    owner: Vec<Sym>,
+    /// Whether it implements `Serialize` or `Deserialize`, which a derive never writes in the
+    /// source.
+    serde: bool,
+    literals: Vec<Sym>,
 }
 
 struct TraitScope<'a> {
@@ -353,6 +368,22 @@ fn proc_macro_names(
     (quoted, applied)
 }
 
+/// The string literals of the impl blocks of every type `reached` implements `Serialize` or
+/// `Deserialize` for by hand, by the type's path.
+fn written_by_hand(reached: &Reached) -> HashMap<Box<[Sym]>, HashSet<Sym>> {
+    let blocks = || reached.contributions().flat_map(|c| &c.literals);
+    let mut written: HashMap<Box<[Sym]>, HashSet<Sym>> = blocks()
+        .filter(|block| block.serde)
+        .map(|block| (Box::from(block.owner.as_slice()), HashSet::new()))
+        .collect();
+    for block in blocks() {
+        if let Some(literals) = written.get_mut(block.owner.as_slice()) {
+            literals.extend(&block.literals);
+        }
+    }
+    written
+}
+
 /// Builds indexes, sharing parsed files and per-module contributions between snapshots.
 pub(crate) struct Indexer {
     pub(crate) interner: Interner,
@@ -563,6 +594,7 @@ impl Indexer {
                 .flat_map(|c| c.locals.iter().copied())
                 .collect();
             (index.quoted, index.applied) = proc_macro_names(&self.interner, &reached);
+            index.written_by_hand = written_by_hand(&reached);
         }
         Ok(index)
     }
@@ -1260,6 +1292,21 @@ impl Indexer {
                         members.push(id);
                     }
                     base.pop();
+                }
+            }
+            if !public_only {
+                let serde = source
+                    .as_ref()
+                    .and_then(|path| path.last())
+                    .is_some_and(|&name| {
+                        matches!(self.interner.name(name), "Serialize" | "Deserialize")
+                    });
+                if serde || !block.literals.is_empty() {
+                    out.literals.push(ImplLiterals {
+                        owner: base,
+                        serde,
+                        literals: self.syms(&block.literals),
+                    });
                 }
             }
             if let Some(source) = source {

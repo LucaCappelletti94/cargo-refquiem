@@ -1623,3 +1623,120 @@ fn a_compiled_pattern_path_does_not_declare_its_segments() {
         ]
     );
 }
+
+#[test]
+fn a_hand_written_serde_impl_keeps_a_dropped_rename_alive() {
+    let serialize = "impl serde::Serialize for Kind {\n    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {\n        serializer.serialize_str(match self {\n            Self::Acceptance => \"accettazione\",\n        })\n    }\n}\n";
+    let deserialize = "impl<'de> serde::Deserialize<'de> for Kind {\n    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {\n        match <&str>::deserialize(deserializer)? {\n            \"accettazione\" => Ok(Self::Acceptance),\n            other => Err(serde::de::Error::custom(other)),\n        }\n    }\n}\n";
+    for by_hand in [serialize, deserialize] {
+        let repo = Repo::new();
+        repo.write(
+            "src/lib.rs",
+            "//! The token `accettazione`.\n#[derive(serde::Serialize, serde::Deserialize)]\npub enum Kind {\n    #[serde(rename = \"accettazione\")]\n    Acceptance,\n}\n",
+        );
+        repo.commit("derived");
+        repo.write(
+            "src/lib.rs",
+            &format!(
+                "//! The token `accettazione`.\npub enum Kind {{\n    Acceptance,\n}}\n{by_hand}"
+            ),
+        );
+        repo.commit("by hand");
+
+        assert_eq!(found(&repo), [], "{by_hand}");
+    }
+}
+
+#[test]
+fn a_spelling_a_macro_writes_beside_a_serialize_impl_stays_alive() {
+    let repo = Repo::new();
+    repo.write(
+        "src/lib.rs",
+        "//! The token `accettazione`.\nmod kind;\npub use kind::Kind;\n",
+    );
+    repo.write(
+        "src/kind.rs",
+        "#[derive(serde::Serialize)]\npub enum Kind {\n    #[serde(rename = \"accettazione\")]\n    Acceptance,\n}\n",
+    );
+    repo.commit("derived");
+    repo.write(
+        "src/lib.rs",
+        "//! The token `accettazione`.\nmod kind;\nmod token;\npub use kind::Kind;\n",
+    );
+    repo.write(
+        "src/token.rs",
+        r#"pub(crate) trait Token {
+    fn token(&self) -> &str;
+}
+
+macro_rules! tokens {
+    ($type:ty, { $($variant:ident => $token:literal,)+ }) => {
+        impl $crate::token::Token for $type {
+            fn token(&self) -> &str {
+                match self {
+                    $(Self::$variant => $token,)+
+                }
+            }
+        }
+
+        impl core::str::FromStr for $type {
+            type Err = ();
+
+            fn from_str(text: &str) -> Result<Self, ()> {
+                match text {
+                    $($token => Ok(Self::$variant),)+
+                    _ => Err(()),
+                }
+            }
+        }
+
+        $crate::token::by_token!($type);
+    };
+}
+
+macro_rules! by_token {
+    ($type:ty) => {
+        #[cfg(feature = "serde")]
+        impl serde::Serialize for $type {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_str($crate::token::Token::token(self))
+            }
+        }
+    };
+}
+
+pub(crate) use {by_token, tokens};
+"#,
+    );
+    repo.write(
+        "src/kind.rs",
+        "use crate::token::tokens;\n\npub enum Kind {\n    Acceptance,\n}\n\ntokens!(Kind, { Acceptance => \"accettazione\", });\n",
+    );
+    repo.commit("by macro");
+
+    assert_eq!(found(&repo), []);
+}
+
+#[test]
+fn a_spelling_written_without_a_serde_impl_is_still_removed() {
+    let repo = Repo::new();
+    repo.write(
+        "src/lib.rs",
+        "//! The token `accettazione`.\n#[derive(serde::Serialize)]\npub enum Kind {\n    #[serde(rename = \"accettazione\")]\n    Acceptance,\n}\n",
+    );
+    repo.commit("derived");
+    repo.write(
+        "src/lib.rs",
+        "//! The token `accettazione`.\npub enum Kind {\n    Acceptance,\n}\nimpl core::str::FromStr for Kind {\n    type Err = ();\n    fn from_str(text: &str) -> Result<Self, ()> {\n        match text {\n            \"accettazione\" => Ok(Self::Acceptance),\n            _ => Err(()),\n        }\n    }\n}\n",
+    );
+    repo.commit("parsed only");
+
+    let rows: Vec<(String, usize)> = found(&repo).into_iter().map(|m| (m.0, m.2)).collect();
+    assert_eq!(
+        rows,
+        [
+            ("fixture::Kind::\"accettazione\"".to_owned(), 1),
+            ("fixture::Kind::\"accettazione\"".to_owned(), 9),
+        ]
+    );
+}

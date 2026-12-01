@@ -283,7 +283,10 @@ fn walked(
 
     let mut removed: Vec<PathId> = states
         .paths()
-        .filter(|&id| !kept_by_macro(&indexer.interner, head_index, id))
+        .filter(|&id| {
+            !kept_by_macro(&indexer.interner, head_index, id)
+                && !written_by_hand(&indexer.interner, head_index, id)
+        })
         .collect();
     let removals = removals(&indexer.interner, &removed, commits, states);
     let alive = [&head_index.paths, &dependencies.paths];
@@ -1311,6 +1314,28 @@ fn kept_by_macro(interner: &Interner, head: &Index, id: PathId) -> bool {
         }
     }
     false
+}
+
+/// Whether the serialized spelling `id` is a string literal head still writes in an impl block
+/// of its owning type, or of the type a re-export of it stands for, when that type has a
+/// hand-written `Serialize` or `Deserialize` impl.
+fn written_by_hand(interner: &Interner, head: &Index, id: PathId) -> bool {
+    let (ItemKind::Serialized, [owner @ .., marker, spelling]) =
+        (interner.kind(id), interner.segments(id))
+    else {
+        return false;
+    };
+    if interner.name(*marker) != SERDE_MARKER {
+        return false;
+    }
+    (2..owner.len()).any(|len| {
+        let prefix = &owner[..len];
+        let literals = head.written_by_hand.get(prefix).or_else(|| {
+            let origin = head.origins.get(&interner.find_path(prefix)?)?;
+            head.written_by_hand.get(interner.segments(*origin))
+        });
+        literals.is_some_and(|literals| literals.contains(spelling))
+    })
 }
 
 /// Whether a `quote!` of the crate defining a workspace procedural macro the head type at
