@@ -1320,10 +1320,9 @@ fn kept_by_macro(interner: &Interner, head: &Index, id: PathId) -> bool {
 /// of its owning type, or of the type a re-export of it stands for, when that type has a
 /// hand-written `Serialize` or `Deserialize` impl.
 fn written_by_hand(interner: &Interner, head: &Index, id: PathId) -> bool {
-    if interner.kind(id) != ItemKind::Serialized {
-        return false;
-    }
-    let [owner @ .., marker, spelling] = interner.segments(id) else {
+    let (ItemKind::Serialized, [owner @ .., marker, spelling]) =
+        (interner.kind(id), interner.segments(id))
+    else {
         return false;
     };
     if interner.name(*marker) != SERDE_MARKER {
