@@ -96,6 +96,9 @@ pub(crate) struct Impl {
     pub(crate) trait_path: Option<Vec<String>>,
     /// Each item, visible when it is `pub` or the impl is of a trait.
     pub(crate) items: Vec<ImplMember>,
+    /// The values of the string literals in its items outside attributes, sorted and
+    /// deduplicated.
+    pub(crate) literals: Vec<String>,
 }
 
 /// An item of an impl block.
@@ -913,6 +916,7 @@ impl Collector<'_> {
             self_ty: segments,
             trait_path: item.trait_.as_ref().map(|(path, _)| path_segments(path)),
             items,
+            literals: string_literals(item),
         });
     }
 
@@ -1342,6 +1346,23 @@ fn string_literal(expr: &syn::Expr) -> Option<String> {
         }) => Some(s.value()),
         _ => None,
     }
+}
+
+/// The values of the string literals in `item` outside attributes, sorted and deduplicated.
+fn string_literals(item: &syn::ItemImpl) -> Vec<String> {
+    struct Literals(Vec<String>);
+    impl<'ast> Visit<'ast> for Literals {
+        fn visit_attribute(&mut self, _: &'ast Attribute) {}
+
+        fn visit_lit_str(&mut self, literal: &'ast syn::LitStr) {
+            self.0.push(literal.value());
+        }
+    }
+    let mut literals = Literals(Vec::new());
+    literals.visit_item_impl(item);
+    literals.0.sort_unstable();
+    literals.0.dedup();
+    literals.0
 }
 
 /// `name` without a leading `r#`.
