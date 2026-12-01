@@ -9,7 +9,7 @@ use ra_ap_rustc_lexer::{
 
 use crate::manifest::is_dependency_table;
 use crate::removal::{self, Segment};
-use crate::{Context, HashSet, Kind, Source};
+use crate::{Context, HashMap, HashSet, Kind, Source};
 
 #[derive(Debug)]
 pub(crate) struct MarkdownError;
@@ -926,7 +926,7 @@ fn path_bound(spelled: &Spelled, bound: &HashSet<&str>) -> bool {
 
 /// The identifier tokens of compiled `code` at `base`, outside its paths and attribute arguments
 /// and other than the names it binds itself, whose paths starting at such a name are dropped
-/// from `out`. Returns the names it binds.
+/// from `out`. Its mentions are then read through its own imports. Returns the names it binds.
 fn code_names(code: &str, base: usize, context: Context, out: &mut Vec<Spelled>) -> Vec<String> {
     let tokens = code_tokens(code);
     let block = Tokens {
@@ -952,7 +952,95 @@ fn code_names(code: &str, base: usize, context: Context, out: &mut Vec<Spelled>)
             out.push(name(code, base, span, false, context));
         }
     }
+    let imports = imports(block);
+    if !imports.is_empty() {
+        for spelled in out.iter_mut().filter(|spelled| base <= spelled.start) {
+            read_through(spelled, &imports);
+        }
+    }
     bound.into_iter().map(str::to_owned).collect()
+}
+
+/// The names the `use` declarations of compiled `block` bring into scope, each with the path
+/// it imports, read through the block's earlier imports. Globs bring no name.
+fn imports(block: Tokens<'_>) -> HashMap<String, Vec<String>> {
+    let mut imports = HashMap::new();
+    for (i, &(start, _, kind)) in block.tokens.iter().enumerate() {
+        if kind != TokenKind::Ident || block.text(i) != "use" {
+            continue;
+        }
+        let Some(&(_, end, _)) = block.tokens[i..]
+            .iter()
+            .find(|token| token.2 == TokenKind::Semi)
+        else {
+            break;
+        };
+        if let Ok(item) = syn::parse_str::<syn::ItemUse>(&block.code[start..end]) {
+            use_tree(&item.tree, &mut Vec::new(), &mut imports);
+        }
+    }
+    imports
+}
+
+/// Adds the names `tree`, under the path `prefix`, brings into scope to `imports`.
+fn use_tree(
+    tree: &syn::UseTree,
+    prefix: &mut Vec<String>,
+    imports: &mut HashMap<String, Vec<String>>,
+) {
+    use syn::ext::IdentExt;
+    let (ident, alias) = match tree {
+        syn::UseTree::Path(path) => {
+            prefix.push(path.ident.unraw().to_string());
+            use_tree(&path.tree, prefix, imports);
+            prefix.pop();
+            return;
+        }
+        syn::UseTree::Group(group) => {
+            for tree in &group.items {
+                use_tree(tree, prefix, imports);
+            }
+            return;
+        }
+        syn::UseTree::Glob(_) => return,
+        syn::UseTree::Name(name) => (name.ident.unraw().to_string(), None),
+        syn::UseTree::Rename(rename) => (
+            rename.ident.unraw().to_string(),
+            Some(rename.rename.unraw().to_string()),
+        ),
+    };
+    let mut source = match prefix.first().and_then(|first| imports.get(first)) {
+        Some(imported) => imported.iter().chain(&prefix[1..]).cloned().collect(),
+        None => prefix.clone(),
+    };
+    if ident != "self" {
+        source.push(ident);
+    }
+    let Some(name) = alias.or_else(|| source.last().cloned()) else {
+        return;
+    };
+    if name != "_" && source.len() >= 2 {
+        imports.insert(name, source);
+    }
+}
+
+/// Reads `spelled`, a bare name or a path starting at one, as the path the import of that name
+/// in `imports` spells.
+fn read_through(spelled: &mut Spelled, imports: &HashMap<String, Vec<String>>) {
+    let first = match &spelled.named {
+        Named::Path if !spelled.leading_colon => spelled.segments.first(),
+        Named::Name { word, data: false } => Some(word),
+        _ => None,
+    };
+    let Some(source) = first.and_then(|first| imports.get(first)) else {
+        return;
+    };
+    if spelled.named == Named::Path {
+        spelled.segments.splice(..1, source.iter().cloned());
+    } else {
+        spelled.named = Named::Path;
+        spelled.segments.clone_from(source);
+    }
 }
 
 /// Which of `block`'s tokens sit inside the arguments of an attribute, where words name the
@@ -1321,9 +1409,9 @@ fn destination(raw: &str, start: usize, dest: &str, context: Context, found: &mu
     }
 }
 
-/// Records what the link spanning `raw` at `start` names. Returns whether the link is an
-/// intra-doc label whose text must not be scanned again. A label with a reference definition
-/// names only what the definition does, which the definitions pass records.
+/// Records what the link spanning `raw` at `start` names. Returns whether the link's label must
+/// not be scanned again, as for an intra-doc label recorded here or the label of a reference
+/// definition, which names only what the definition does and the definitions pass records.
 fn link_start(
     raw: &str,
     start: usize,
@@ -1347,6 +1435,7 @@ fn link_start(
             destination(raw, start, dest, context, found);
             false
         }
+        LinkType::Shortcut | LinkType::Collapsed => true,
         _ => false,
     }
 }

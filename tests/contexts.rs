@@ -16,7 +16,7 @@ mod vendor;
 use common::{PACKAGE, Repo};
 use context::context;
 use found_by_path::found_by_path;
-use found_kinds::mention;
+use found_kinds::{found, mention};
 use refquiem::{Context, ItemKind, Kind, Source};
 
 const BEFORE: &str =
@@ -283,6 +283,54 @@ fn compile_fail_and_commented_fences_are_compiled_code_blocks() {
     let compiled = context(Source::DocComment, Kind::CodeBlock { compiled: true });
     let uncompiled = context(Source::DocComment, Kind::CodeBlock { compiled: false });
     assert_eq!(got, [compiled, compiled, uncompiled]);
+}
+
+#[test]
+fn a_compiled_example_reads_a_path_through_its_own_imports() {
+    let repo = Repo::new();
+    repo.write(
+        "src/lib.rs",
+        "pub enum Step {\n    Function(u8),\n}\npub struct Form;\n",
+    );
+    repo.commit("start");
+    repo.write(
+        "src/lib.rs",
+        "/// ```
+/// use other::{Step, Shape as Form};
+/// let step = Step::Function(1);
+/// let form: Form = Form;
+/// ```
+///
+/// ```
+/// use fixture::Step;
+/// let step = Step::Function(1);
+/// ```
+pub fn uses() {}
+",
+    );
+    repo.commit("drop the local Step and Form");
+
+    assert_eq!(
+        found(&repo),
+        [
+            mention(
+                "fixture::Step",
+                ItemKind::Enum,
+                "src/lib.rs",
+                8,
+                9,
+                "fixture::Step"
+            ),
+            mention(
+                "fixture::Step::Function",
+                ItemKind::Variant,
+                "src/lib.rs",
+                9,
+                16,
+                "Step::Function"
+            ),
+        ]
+    );
 }
 
 #[test]
