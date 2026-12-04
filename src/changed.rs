@@ -128,7 +128,7 @@ impl Changed {
         let mut by_suffix: HashMap<Box<[Sym]>, Option<PathId>> = HashMap::new();
         let mut by_name: HashMap<Sym, Vec<Carrier>> = HashMap::new();
         for &id in &head.paths {
-            let item = origin(head, id);
+            let item = head.origin(id);
             if !parts.contains_key(&item) {
                 continue;
             }
@@ -151,7 +151,7 @@ impl Changed {
             let named = head
                 .paths
                 .iter()
-                .map(|&id| (id, origin(head, id), head.public.contains(&id)));
+                .map(|&id| (id, head.origin(id), head.public.contains(&id)));
             let dependencies = dependencies.iter().map(|&id| (id, id, true));
             for (id, item, public) in named.chain(dependencies) {
                 let kind = interner.kind(id);
@@ -353,15 +353,6 @@ fn member(owner: ItemKind, kind: ItemKind, definition: &Definition) -> Option<Me
         }),
         _ => definition.member,
     }
-}
-
-/// The item path `id` of `head` stands for: itself when declared, else the declared path its
-/// re-export, alias copy or lent member stands for.
-fn origin(head: &Index, id: PathId) -> PathId {
-    if head.definitions.contains_key(&id) {
-        return id;
-    }
-    head.origins.get(&id).copied().unwrap_or(id)
 }
 
 /// The suffixes of `segments` with at least two segments, longest first.

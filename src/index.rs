@@ -45,9 +45,9 @@ pub(crate) struct Index {
     pub(crate) signatures: HashMap<PathId, Rc<str>>,
     /// What each declared item says, merged over the declarations of one path.
     pub(crate) definitions: HashMap<PathId, ItemDefinition>,
-    /// At head, the path each re-export, alias copy or lent member stands for.
+    /// The path each re-export, alias copy or lent member stands for.
     pub(crate) origins: HashMap<PathId, PathId>,
-    /// At head, the paths reachable from outside their crate.
+    /// The paths reachable from outside their crate.
     pub(crate) public: HashSet<PathId>,
     /// The dependency tables of every dependency entry, as [`manifest::NORMAL`] bits.
     pub(crate) tables: HashMap<PathId, u8>,
@@ -55,6 +55,17 @@ pub(crate) struct Index {
     pub(crate) unexpanded: HashSet<Sym>,
     /// Every re-export with the source it stands for.
     pub(crate) reexports: Reexports,
+}
+
+impl Index {
+    /// The item path `id` stands for, itself when declared, else the declared path its
+    /// re-export, alias copy or lent member stands for.
+    pub(crate) fn origin(&self, id: PathId) -> PathId {
+        if self.definitions.contains_key(&id) {
+            return id;
+        }
+        self.origins.get(&id).copied().unwrap_or(id)
+    }
 }
 
 /// A named or glob re-export with its module, source, alias and visibility.
@@ -551,24 +562,13 @@ impl Indexer {
                 .flat_map(|c| c.declared_traits.iter().copied()),
             reached.contributions().flat_map(|c| &c.traits),
         );
-        index.reexports = if head {
-            let mut hidden = hidden_paths(
+        let resolved = if head {
+            let hidden = hidden_paths(
                 reached
                     .contributions()
                     .map(|c| (c.hidden.as_slice(), c.exposed.as_slice())),
             );
-            self.expose_traits(&index.paths, &mut hidden, &uses, &lends, &traits, &crates);
-            let private = hidden.clone();
-            let (reexports, origins) =
-                self.resolve_aliases(&mut index.paths, &mut hidden, &uses, &lends, &crates);
-            index.origins = origins;
-            index.public = index
-                .paths
-                .iter()
-                .copied()
-                .filter(|&id| public_path(id, &self.interner, &private, &hidden))
-                .collect();
-            reexports
+            self.resolved(&mut index.paths, hidden, &uses, &lends, &traits, &crates)
         } else {
             let inputs = AliasInputs {
                 roots: roots
@@ -582,6 +582,9 @@ impl Indexer {
             };
             self.recalled_aliases(&mut index.paths, &inputs)
         };
+        index.reexports = resolved.reexports;
+        index.origins = resolved.origins;
+        index.public = resolved.public;
         if head {
             index.alive = macro_idents(&mut self.interner, &reached);
             index.unexpanded = reached
@@ -1111,20 +1114,16 @@ impl Indexer {
                 .flat_map(|l| l.declared_traits.iter().copied()),
             libraries.iter().flat_map(|l| &l.traits),
         );
-        let mut hidden = hidden_paths(
+        let hidden = hidden_paths(
             libraries
                 .iter()
                 .map(|library| (library.hidden.as_slice(), library.exposed.as_slice())),
         );
-        self.expose_traits(&paths, &mut hidden, &uses, &lends, &traits, &crates);
-        // What lies below a private module goes even where a `pub use` shares the module's path.
-        let private = hidden.clone();
-        self.resolve_aliases(&mut paths, &mut hidden, &uses, &lends, &crates);
-        paths.retain(|&id| {
-            let segments = self.interner.segments(id);
-            roots.contains(&segments[0]) && public_path(id, &self.interner, &private, &hidden)
-        });
-        paths
+        let mut public = self
+            .resolved(&mut paths, hidden, &uses, &lends, &traits, &crates)
+            .public;
+        public.retain(|&id| roots.contains(&self.interner.segments(id)[0]));
+        public
     }
 
     fn contribution(
@@ -1550,6 +1549,33 @@ impl Indexer {
         }
     }
 
+    /// Resolves the re-exports, alias copies and lent members of `paths`, whose declarations
+    /// hide the `hidden` paths, with the paths then reachable from outside their crate.
+    fn resolved(
+        &mut self,
+        paths: &mut HashSet<PathId>,
+        mut hidden: HashSet<PathId>,
+        uses: &[&UseDecl],
+        lends: &[&LendDecl],
+        traits: &TraitScope<'_>,
+        crates: &[Sym],
+    ) -> Resolved {
+        self.expose_traits(paths, &mut hidden, uses, lends, traits, crates);
+        // What lies below a private module goes even where a `pub use` shares the module's path.
+        let private = hidden.clone();
+        let (reexports, origins) = self.resolve_aliases(paths, &mut hidden, uses, lends, crates);
+        let public = paths
+            .iter()
+            .copied()
+            .filter(|&id| public_path(id, &self.interner, &private, &hidden))
+            .collect();
+        Resolved {
+            reexports,
+            origins,
+            public,
+        }
+    }
+
     /// Adds re-export paths and, for sources inside the workspace, everything below them, then
     /// the members a `Deref` target or a supertrait lends. Paths only a non-`pub` re-export or a
     /// copy of a hidden path creates join `hidden`. Returns every re-export with its source.
@@ -1702,7 +1728,7 @@ impl Indexer {
         }
     }
 
-    /// [`Self::resolve_aliases`] for a snapshot other than head, reusing the result of a recent
+    /// [`Self::resolved`] for a snapshot other than head, reusing the result of a recent
     /// snapshot whose inputs were identical. A digest match is only a candidate, verified
     /// field by field, so a collision costs a comparison, never a wrong result. A resolution
     /// reads nothing but its inputs and the paths it interns, which stay interned, so the
@@ -1711,7 +1737,7 @@ impl Indexer {
         &mut self,
         paths: &mut HashSet<PathId>,
         inputs: &AliasInputs<'_>,
-    ) -> Reexports {
+    ) -> Resolved {
         let key = alias_key(inputs);
         let hash = self.alias_hasher.hash_one(&key);
         let found = self
@@ -1720,11 +1746,11 @@ impl Indexer {
             .position(|entry| reusable(entry, hash, &key, inputs));
         if let Some(entry) = found.and_then(|at| self.aliases.remove(at)) {
             paths.extend(&entry.added);
-            let reexports = entry.reexports.clone();
+            let resolved = entry.resolved.clone();
             self.aliases.push_front(entry);
-            return reexports;
+            return resolved;
         }
-        let mut hidden = hidden_paths(inputs.entries.iter().map(|entry| {
+        let hidden = hidden_paths(inputs.entries.iter().map(|entry| {
             (
                 entry.contribution.hidden.as_slice(),
                 entry.contribution.exposed.as_slice(),
@@ -1732,17 +1758,14 @@ impl Indexer {
         }));
         let mut before: Vec<PathId> = paths.iter().copied().collect();
         before.sort_unstable();
-        self.expose_traits(
+        let resolved = self.resolved(
             paths,
-            &mut hidden,
+            hidden,
             inputs.uses,
             inputs.lends,
             inputs.traits,
             inputs.crates,
         );
-        let reexports = self
-            .resolve_aliases(paths, &mut hidden, inputs.uses, inputs.lends, inputs.crates)
-            .0;
         let added = paths
             .iter()
             .copied()
@@ -1758,9 +1781,9 @@ impl Indexer {
                 .map(|entry| Rc::clone(&entry.contribution))
                 .collect(),
             added,
-            reexports: reexports.clone(),
+            resolved: resolved.clone(),
         });
-        reexports
+        resolved
     }
 
     /// The path `source` names when used inside `module`, and whether no path joining `paths`
@@ -2125,7 +2148,15 @@ struct AliasEntry {
     contributions: Vec<Rc<Contribution>>,
     /// The paths the resolution added.
     added: Vec<PathId>,
+    resolved: Resolved,
+}
+
+/// What resolving a snapshot's re-exports, alias copies and lent members gives.
+#[derive(Clone, Default)]
+struct Resolved {
     reexports: Reexports,
+    origins: HashMap<PathId, PathId>,
+    public: HashSet<PathId>,
 }
 
 /// The inputs of one alias resolution.
@@ -2319,7 +2350,7 @@ fn public_path(
 mod tests {
     use super::{
         AliasEntry, AliasInputs, BuildHasher, Contribution, Entry, FileCache, Implemented, Indexer,
-        LendDecl, PathId, Reexports, Sym, TraitScope, UseDecl, Visit, alias_key, reusable,
+        LendDecl, PathId, Resolved, Sym, TraitScope, UseDecl, Visit, alias_key, reusable,
     };
     use std::rc::Rc;
 
@@ -2531,7 +2562,7 @@ mod tests {
                     .map(|e| Rc::clone(&e.contribution))
                     .collect(),
                 added: vec![],
-                reexports: Reexports::new(),
+                resolved: Resolved::default(),
             };
             assert!(reusable(&entry, hash, &key, inputs));
             assert!(
@@ -2555,7 +2586,7 @@ mod tests {
                     Rc::clone(&entry.contributions[0]),
                 ],
                 added: vec![],
-                reexports: Reexports::new(),
+                resolved: Resolved::default(),
             };
             assert!(
                 !reusable(&more, hash, &key, inputs),
@@ -2568,7 +2599,7 @@ mod tests {
                     c.paths.pop();
                 }))],
                 added: vec![],
-                reexports: Reexports::new(),
+                resolved: Resolved::default(),
             };
             assert!(
                 !reusable(&drifted, hash, &key, inputs),

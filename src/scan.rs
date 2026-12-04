@@ -91,6 +91,9 @@ struct IndexedRange {
     boundary: HashMap<ObjectId, Option<HashSet<PathId>>>,
     /// What the asked starting revision declares, empty when none was asked.
     start_definitions: HashMap<PathId, Definition>,
+    /// The paths some tree has where head lacks them, which no such tree reaches by their name
+    /// from outside their crate.
+    private: HashSet<PathId>,
 }
 
 struct Suggestable {
@@ -313,6 +316,7 @@ fn walked(
         &entries,
         &indexer.crates,
         &rooted,
+        &walk.private,
     );
     matcher.add_vocabulary(&config.allow);
     let filter = filter(
@@ -761,6 +765,7 @@ fn index_range(
         .map(|commit| commit.tree);
     let mut start_definitions = HashMap::new();
     let mut states = States::default();
+    let mut exposed = HashSet::new();
     let mut first_seen: HashMap<PathId, usize> = HashMap::new();
     // Head's paths by table position, an id interned after head reading as absent.
     let head_at =
@@ -785,21 +790,26 @@ fn index_range(
         let oldest = *oldest;
         let snapshot = TreeSnapshot::new(repo, commit.tree, &indexer.trees);
         let mut index = indexer.index(&snapshot, &layout.workspace, false)?;
-        if start_tree == Some(commit.tree) {
-            start_definitions = std::mem::take(&mut index.definitions);
-        }
+        let interner = &indexer.interner;
+        let named = |id: PathId| (interner.segments(id).last().copied(), index.origin(id));
+        let reachable: HashSet<_> = index.public.iter().map(|&id| named(id)).collect();
         let missing = index.paths.iter().filter_map(|&path| {
             if in_head.get(head_at(path)) == Some(&true) {
                 first_seen
                     .entry(path)
                     .and_modify(|first| *first = (*first).max(oldest))
                     .or_insert(oldest);
-                None
-            } else {
-                Some(path)
+                return None;
             }
+            if reachable.contains(&named(path)) {
+                exposed.insert(path);
+            }
+            Some(path)
         });
         let next = states.add_tree(missing, index.complete);
+        if start_tree == Some(commit.tree) {
+            start_definitions = std::mem::take(&mut index.definitions);
+        }
         *slot = Some(next);
         states.slot_of.push(next);
     }
@@ -827,11 +837,16 @@ fn index_range(
         });
         boundary.insert(parent, missing);
     }
+    let private = states
+        .paths()
+        .filter(|path| !exposed.contains(path))
+        .collect();
     Ok(IndexedRange {
         states,
         first_seen,
         boundary,
         start_definitions,
+        private,
     })
 }
 
@@ -1790,6 +1805,8 @@ struct Matcher<'a> {
     quoted_by_crate: &'a HashMap<Sym, HashSet<Sym>>,
     /// Removed items other than serialized spellings, by last segment, ranked.
     removed_names: HashMap<Sym, Vec<PathId>>,
+    /// The removed workspace paths no snapshot reached by their name from outside their crate.
+    private: &'a HashSet<PathId>,
     /// Removed serialized spellings, by spelling, ranked.
     removed_spellings: HashMap<Sym, Vec<PathId>>,
     /// The library crate names of head.
@@ -1815,7 +1832,7 @@ impl<'a> Matcher<'a> {
     }
     /// Builds the matcher of head and its dependencies in `shared` from the `removed` paths in
     /// their [`ranked`] order, where the `rooted` among them match only as whole paths from
-    /// their crate root.
+    /// their crate root, and the `private` ones were never reachable from outside their crate.
     fn new(
         interner: &'a Interner,
         shared: &Shared<'a>,
@@ -1823,6 +1840,7 @@ impl<'a> Matcher<'a> {
         entries: &'a Entries<'a>,
         crates: &'a HashSet<Sym>,
         rooted: &HashSet<PathId>,
+        private: &'a HashSet<PathId>,
     ) -> Self {
         let head = shared.head_index;
         let dependencies = shared.dependencies;
@@ -1895,6 +1913,7 @@ impl<'a> Matcher<'a> {
             applied,
             quoted_by_crate: &head.quoted,
             removed_names,
+            private,
             removed_spellings,
             libs: head.libs.iter().map(|&lib| interner.name(lib)).collect(),
             std: stdlib::layers(),
@@ -1936,7 +1955,9 @@ impl<'a> Matcher<'a> {
             }
             Named::Binary(name) => self.entries.stale(&[ItemKind::Binary], name, scope),
             Named::Example(name) => self.entries.stale(&[ItemKind::Example], name, scope),
-            Named::Name { word, data } => self.stale_name(word, *data, path.context, (own, scope)),
+            Named::Name { word, data } => {
+                self.stale_name(word, *data, path.context, (own, scope), module)
+            }
         }
     }
 
@@ -2052,13 +2073,15 @@ impl<'a> Matcher<'a> {
 
     /// Resolves a bare item or serialized name, subject to live names and vocabulary ambiguity.
     /// A serialized spelling counts only in a member whose code can name its type's crate, the
-    /// crate `own` mentions belong to coming first.
+    /// crate `own` mentions belong to coming first. A bare name in a Rust file read as `module`
+    /// names no item private to another crate.
     fn stale_name(
         &self,
         word: &str,
         data: bool,
         context: Context,
         (own, scope): (Option<Sym>, Option<&str>),
+        module: Option<&[Sym]>,
     ) -> Option<PathId> {
         let sym = self.interner.find_sym(word)?;
         let claimed = self.names.contains(&sym)
@@ -2080,7 +2103,12 @@ impl<'a> Matcher<'a> {
             .into_iter()
             .flatten()
             .copied()
-            .filter(|&id| !sql || self.interner.kind(id) != ItemKind::SqlFunction);
+            .filter(|&id| !sql || self.interner.kind(id) != ItemKind::SqlFunction)
+            .filter(|&id| {
+                module.is_none_or(|module| {
+                    !self.private.contains(&id) || self.interner.segments(id)[0] == module[0]
+                })
+            });
         if let Some(id) = self.pick(named, own) {
             return Some(id);
         }

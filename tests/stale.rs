@@ -221,6 +221,83 @@ fn a_later_removal_wins_a_bare_name_outside_any_member() {
     );
 }
 
+/// Removed functions of `alpha`, one private, one public and one of a private module that a
+/// `pub use` re-exports, read by their bare names in `alpha`, its integration test, the member
+/// `beta` and the README.
+#[test]
+fn a_bare_name_in_another_crate_never_names_a_removed_private_item() {
+    let repo = Repo::new();
+    repo.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"alpha\", \"beta\"]\nresolver = \"2\"\n",
+    );
+    for member in ["alpha", "beta"] {
+        repo.write(
+            &format!("{member}/Cargo.toml"),
+            &format!("[package]\nname = \"{member}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        );
+    }
+    repo.write(
+        "alpha/src/lib.rs",
+        "pub mod inner;\nmod sibling;\nmod a_hidden;\npub use a_hidden::exported_probe;\n",
+    );
+    repo.write("alpha/src/a_hidden.rs", "pub fn exported_probe() {}\n");
+    repo.write(
+        "alpha/src/inner.rs",
+        "fn refuse_cycle(key: u8) {}\npub fn retired_probe_842() {}\n",
+    );
+    repo.write(
+        "alpha/src/sibling.rs",
+        "// Mirrors `refuse_cycle()`.\npub fn check() {}\n",
+    );
+    repo.write(
+        "alpha/tests/it.rs",
+        "/// `refuse_cycle()`, `inner::refuse_cycle` and `retired_probe_842()`.\nfn fixture() {}\n",
+    );
+    repo.write(
+        "beta/src/lib.rs",
+        "/// Unlike `refuse_cycle()`, like `exported_probe()`.\npub fn beta() {}\n",
+    );
+    repo.write("README.md", "`refuse_cycle()` refuses a cycle.\n");
+    repo.commit("refuse cycles");
+    repo.write("alpha/src/lib.rs", "pub mod inner;\nmod sibling;\n");
+    repo.write("alpha/src/inner.rs", "pub fn kept() {}\n");
+    repo.commit("drop all three");
+
+    let rows: Vec<_> = mentions(&repo.run())
+        .into_iter()
+        .map(|m| (m.0, m.1, m.2))
+        .collect();
+    let row =
+        |path: &str, text: &str, file: &str| (path.to_owned(), text.to_owned(), file.to_owned());
+    assert_eq!(
+        rows,
+        [
+            row(
+                "alpha::a_hidden::exported_probe",
+                "exported_probe",
+                "beta/src/lib.rs"
+            ),
+            row(
+                "alpha::inner::refuse_cycle",
+                "inner::refuse_cycle",
+                "alpha/tests/it.rs"
+            ),
+            row("alpha::inner::refuse_cycle", "refuse_cycle", "README.md"),
+            row(
+                "alpha::inner::refuse_cycle",
+                "refuse_cycle",
+                "alpha/src/sibling.rs"
+            ),
+            row(
+                "alpha::inner::retired_probe_842",
+                "retired_probe_842",
+                "alpha/tests/it.rs"
+            ),
+        ]
+    );
+}
+
 #[test]
 fn public_aliases_keep_members_when_a_private_cfg_alias_shares_the_name() {
     let repo = Repo::new();
