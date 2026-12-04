@@ -192,11 +192,12 @@ impl Changed {
         self.by_suffix.get(suffix).copied().flatten()
     }
 
-    /// The changed item the bare `name` names, read in crate `own` or outside every crate: the
-    /// only item carrying it, else the only one that is public or of `own`.
+    /// The changed item the bare `name` names, read in crate `own` or outside every crate. Text
+    /// in a crate reads only items public or of that crate, and text outside every crate reads
+    /// the only item carrying the name, else only public ones.
     pub(crate) fn named_bare(&self, name: Sym, own: Option<Sym>) -> Option<PathId> {
         let carriers = self.by_name.get(&name)?;
-        let item = if let [only] = carriers.as_slice() {
+        let item = if let ([only], None) = (carriers.as_slice(), own) {
             only.item
         } else {
             let mut visible = carriers
