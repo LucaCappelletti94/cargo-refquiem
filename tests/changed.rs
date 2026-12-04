@@ -391,6 +391,41 @@ fn a_changed_crate_private_carrier_stays_ambiguous_in_its_crate_and_hidden_outsi
     assert_eq!(changed(&scan(&repo, &base)), []);
 }
 
+#[test]
+fn a_bare_name_in_another_crate_never_names_a_private_item() {
+    let repo = Repo::new();
+    repo.write("src/lib.rs", "mod inner;\nmod other;\n");
+    repo.write("src/inner.rs", "fn refuse_cycle(key: u8) {}\n");
+    repo.write(
+        "src/other.rs",
+        "// Mirrors `refuse_cycle()`.\npub fn check() {}\n",
+    );
+    repo.write(
+        "tests/it.rs",
+        "/// `refuse_cycle()` refuses a cycle.\nfn fixture() -> &'static str {\n    \"CREATE FUNCTION refuse_cycle() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;\"\n}\n",
+    );
+    repo.write("README.md", "`refuse_cycle()` refuses a cycle.\n");
+    let base = repo.commit("refuse cycles");
+    repo.write("src/inner.rs", "fn refuse_cycle(key: u8, hides: bool) {}\n");
+    repo.commit("hide rows");
+
+    assert_eq!(
+        lines(&scan(&repo, &base)),
+        [
+            (
+                "fixture::inner::refuse_cycle".to_owned(),
+                "README.md".to_owned(),
+                1
+            ),
+            (
+                "fixture::inner::refuse_cycle".to_owned(),
+                "src/other.rs".to_owned(),
+                1
+            ),
+        ]
+    );
+}
+
 /// `(item path, file, line)` for every changed item mention, sorted.
 fn lines(report: &refquiem::Report) -> Vec<(String, String, usize)> {
     changed(report)
