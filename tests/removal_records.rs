@@ -130,6 +130,46 @@ fn a_list_ending_in_a_noun_phrase_stays_reported_unless_a_plural_predicate_remov
 }
 
 #[test]
+fn a_removal_past_a_relative_clause_or_by_a_joined_going_verb_is_not_reported() {
+    let repo = removed();
+    repo.write(
+        "PLAN.md",
+        "`fixture::Gone`, which told the two apart, goes.\n\n\
+         `fixture::Other`, whose callers moved, is removed.\n\n\
+         `fixture::Gone` and its argument go.\n\n\
+         `fixture::Other`, which the handler read, and its cache go.\n",
+    );
+    repo.commit("state the removals");
+
+    assert_eq!(reported(&repo), []);
+}
+
+#[test]
+fn a_relative_clause_or_a_joined_going_verb_keeps_a_current_name_reported() {
+    let repo = removed();
+    repo.write(
+        "PLAN.md",
+        "`fixture::Gone`, which the handler calls, goes into the cache.\n\n\
+         Keep `fixture::Other`, which the parser reads, and the helper goes.\n\n\
+         Call `fixture::Gone` and the cache goes.\n\n\
+         `fixture::Other` and the parser go into the cache.\n\n\
+         `fixture::Gone`, which reads `fixture::Other`, goes.\n",
+    );
+    repo.commit("describe them");
+
+    assert_eq!(
+        reported(&repo),
+        [
+            at("PLAN.md", 1, 2),
+            at("PLAN.md", 3, 7),
+            at("PLAN.md", 5, 7),
+            at("PLAN.md", 7, 2),
+            at("PLAN.md", 9, 31),
+        ]
+    );
+}
+
+#[test]
 fn comments_and_doc_comments_that_state_the_removal_are_not_reported() {
     let repo = removed();
     repo.write(
