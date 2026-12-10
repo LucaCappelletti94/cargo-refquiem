@@ -932,6 +932,49 @@ fn items_added_to_a_trait_report_only_sections_naming_two_items() {
 }
 
 #[test]
+fn a_path_counts_as_a_member_only_qualified_by_its_owner_self_or_a_generic_parameter() {
+    let repo = Repo::new();
+    let message = |variants: &str| {
+        format!(
+            "pub mod send;\n\npub struct Ticket;\n\npub struct Grant;\n\npub enum Message {{\n    Ticket(Ticket),\n    Grant(Grant),\n{variants}}}\n"
+        )
+    };
+    repo.write("src/lib.rs", &message(""));
+    repo.write(
+        "src/send.rs",
+        "use crate::Message;\n\
+         \n\
+         /// A [`Message`] carries a [`crate::Ticket`] or a `wire::Grant`, built by `cargo build --features fast`.\n\
+         pub fn carry() {}\n\
+         \n\
+         /// A [`Message`] is a [`Message::Ticket`] or a [`Message::Grant`].\n\
+         pub fn list() {}\n\
+         \n\
+         /// Sends a [`Message`], an `M::Ticket` or an `M::Grant`.\n\
+         pub fn send<M>(message: M) {}\n\
+         \n\
+         impl Message {\n    \
+             /// Whether a [`Message`] is a [`Self::Ticket`] or a [`Self::Grant`].\n    \
+             pub fn is_known(&self) -> bool {\n        true\n    }\n\
+         }\n",
+    );
+    let base = repo.commit("messages");
+    repo.write("src/lib.rs", &message("    Refused(String),\n"));
+    repo.commit("refuse");
+
+    let mut reported = lines(&scan(&repo, &base));
+    reported.retain(|(path, _, _)| path == "fixture::Message");
+    assert_eq!(
+        reported,
+        [6, 9, 13].map(|line| (
+            "fixture::Message".to_owned(),
+            "src/send.rs".to_owned(),
+            line
+        ))
+    );
+}
+
+#[test]
 fn a_changed_trait_item_beside_an_added_one_reports_every_mention() {
     let (repo, base) = backends();
     repo.write(
