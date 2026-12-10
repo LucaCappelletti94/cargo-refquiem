@@ -944,7 +944,7 @@ fn a_path_counts_as_a_member_only_qualified_by_its_owner_self_or_a_generic_param
         "src/send.rs",
         "use crate::Message;\n\
          \n\
-         /// A [`Message`] carries a [`crate::Ticket`] or a [`crate::Grant`].\n\
+         /// A [`Message`] carries a [`crate::Ticket`] or a `wire::Grant`, built by `cargo build --features fast`.\n\
          pub fn carry() {}\n\
          \n\
          /// A [`Message`] is a [`Message::Ticket`] or a [`Message::Grant`].\n\
