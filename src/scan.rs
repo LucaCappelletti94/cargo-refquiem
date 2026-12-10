@@ -9,7 +9,7 @@ use std::rc::Rc;
 use gix::ObjectId;
 
 use crate::cache::FileCache;
-use crate::changed::{Changed, Seen};
+use crate::changed::{Changed, Members, Seen};
 use crate::config::{self, Category, Config, Filter, load_custom};
 use crate::definition::Definition;
 use crate::deps::{self, Removal, Scratch};
@@ -1131,7 +1131,7 @@ fn find_mentions(
         };
         let mut carried = None;
         let module = head.file_modules.get(&file).map(Vec::as_slice);
-        let mut sections = Sections::new(matcher.interner, &read.mentions, &read.sections);
+        let mut sections = Sections::new(matcher, &read.mentions, &read.sections);
         for path in &read.mentions {
             let mention = |uppercase| {
                 let (line, column) = text::line_column(&starts, source, path.start);
@@ -1165,9 +1165,7 @@ fn find_mentions(
                 && let Some(item) = matcher.changed(changed, path, is_rust, module)
                 && match changed.seen(item, module) {
                     Seen::Nothing => false,
-                    Seen::Beside(members) => sections
-                        .names_at(path.start)
-                        .is_some_and(|names| members.named_in(names)),
+                    Seen::Beside(members) => sections.describe(path.start, item, members),
                     Seen::Changed => true,
                 }
             {
@@ -1185,53 +1183,74 @@ fn find_mentions(
     })
 }
 
+/// A name a section spells, with the name of the item a path qualifies it by, `None` for a
+/// name standing alone or qualified by `Self` or a generic parameter.
+type Spoken = (Option<Sym>, Sym);
+
 /// The names each section of a file spells, computed on first use.
-struct Sections<'r> {
-    interner: &'r Interner,
+struct Sections<'r, 'm> {
+    matcher: &'r Matcher<'m>,
     mentions: &'r [Spelled],
     starts: &'r [usize],
-    names: Option<HashMap<usize, HashSet<Sym>>>,
+    names: Option<HashMap<usize, HashSet<Spoken>>>,
 }
 
-impl<'r> Sections<'r> {
-    /// The sections of a file starting at `starts` and spelling `mentions`.
-    fn new(interner: &'r Interner, mentions: &'r [Spelled], starts: &'r [usize]) -> Self {
+impl<'r, 'm> Sections<'r, 'm> {
+    /// The sections of a file starting at `starts` and spelling `mentions`, read with the
+    /// item names and generic parameters `matcher` knows.
+    fn new(matcher: &'r Matcher<'m>, mentions: &'r [Spelled], starts: &'r [usize]) -> Self {
         Self {
-            interner,
+            matcher,
             mentions,
             starts,
             names: None,
         }
     }
 
-    /// The names the section holding offset `at` spells.
-    fn names_at(&mut self, at: usize) -> Option<&HashSet<Sym>> {
-        let (interner, mentions, starts) = (self.interner, self.mentions, self.starts);
+    /// Whether the section holding offset `at` names enough `members` of `item` to describe
+    /// its change.
+    fn describe(&mut self, at: usize, item: PathId, members: Members<'_>) -> bool {
+        let (matcher, mentions, starts) = (self.matcher, self.mentions, self.starts);
+        let owner = matcher.interner.segments(item).last().copied();
         self.names
-            .get_or_insert_with(|| section_names(interner, mentions, starts))
+            .get_or_insert_with(|| section_names(matcher, mentions, starts))
             .get(&section(starts, at))
+            .is_some_and(|names| {
+                members.named_by(|member| {
+                    names.contains(&(None, member)) || names.contains(&(owner, member))
+                })
+            })
     }
 }
 
 /// The names each section of a file spells in `mentions`, keyed by [`section`], a path by its
-/// last segment.
+/// last segment and the segment before it. A qualifier is a generic parameter where a local
+/// name starting with a capital letter carries it, as a type parameter is spelled.
 fn section_names(
-    interner: &Interner,
+    matcher: &Matcher<'_>,
     mentions: &[Spelled],
     sections: &[usize],
-) -> HashMap<usize, HashSet<Sym>> {
-    let mut named: HashMap<usize, HashSet<Sym>> = HashMap::new();
+) -> HashMap<usize, HashSet<Spoken>> {
+    let interner = matcher.interner;
+    let mut named: HashMap<usize, HashSet<Spoken>> = HashMap::new();
     for path in mentions {
-        let word = match &path.named {
-            Named::Path => path.segments.last(),
-            Named::Name { word, .. } => Some(word),
-            _ => None,
+        let (qualifier, word) = match (&path.named, path.segments.as_slice()) {
+            (Named::Path, [.., qualifier, word]) if qualifier != "Self" => {
+                let Some(sym) = interner.find_sym(qualifier) else {
+                    continue;
+                };
+                let generic =
+                    matcher.locals.contains(&sym) && qualifier.starts_with(char::is_uppercase);
+                (if generic { None } else { Some(sym) }, word)
+            }
+            (Named::Path, [.., word]) | (Named::Name { word, .. }, _) => (None, word),
+            _ => continue,
         };
-        if let Some(sym) = word.and_then(|word| interner.find_sym(word)) {
+        if let Some(sym) = interner.find_sym(word) {
             named
                 .entry(section(sections, path.start))
                 .or_default()
-                .insert(sym);
+                .insert((qualifier, sym));
         }
     }
     named

@@ -74,12 +74,12 @@ pub(crate) struct Members<'c> {
 }
 
 impl Members<'_> {
-    /// Whether `names` holds enough of them to describe the change.
-    pub(crate) fn named_in(mut self, names: &HashSet<Sym>) -> bool {
-        let Some(first) = self.find(|member| names.contains(member)) else {
+    /// Whether text describes the change, `named` telling which of them the text names.
+    pub(crate) fn named_by(mut self, named: impl Fn(Sym) -> bool) -> bool {
+        let Some(first) = self.find(|&member| named(member)) else {
             return false;
         };
-        !self.listed || self.any(|member| member != first && names.contains(&member))
+        !self.listed || self.any(|member| member != first && named(member))
     }
 }
 
