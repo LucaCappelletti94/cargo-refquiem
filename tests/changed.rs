@@ -434,13 +434,14 @@ fn lines(report: &refquiem::Report) -> Vec<(String, String, usize)> {
         .collect()
 }
 
-/// A crate whose `Refusal` is `Empty` alone, described in a guide and in the docs of `parse`
-/// and `check`, of which only the guide's second section and `check` name the variant.
+/// A crate whose `Refusal` is `Empty` or `Blank`, described in a guide and in the docs of
+/// `parse` and `check`, of which the guide's second section and `check` name one variant and
+/// the guide's third section both.
 fn refusals() -> (Repo, String) {
     let repo = Repo::new();
     repo.write(
         "src/lib.rs",
-        "pub mod parse;\n\n/// What parsing can refuse.\npub enum Refusal {\n    /// The input is empty.\n    Empty,\n}\n",
+        "pub mod parse;\n\n/// What parsing can refuse.\npub enum Refusal {\n    /// The input is empty.\n    Empty,\n    Blank,\n}\n",
     );
     repo.write(
         "src/parse.rs",
@@ -462,27 +463,28 @@ fn refusals() -> (Repo, String) {
     );
     repo.write(
         "docs/guide.md",
-        "# Parsing\n\nEvery refusal of `parse` is a `Refusal`.\n\n## Kinds\n\nA `Refusal` is `Empty` when the input holds nothing.\n",
+        "# Parsing\n\nEvery refusal of `parse` is a `Refusal`.\n\n## Kinds\n\nA `Refusal` is `Empty` when the input holds nothing.\n\n## Listing\n\nA `Refusal` is `Empty` or `Blank`.\n",
     );
     let base = repo.commit("refusals");
     (repo, base)
 }
 
 #[test]
-fn an_added_variant_reports_only_sections_naming_a_variant() {
+fn an_added_variant_reports_only_sections_naming_two_variants() {
     let (repo, base) = refusals();
     repo.write(
         "src/lib.rs",
-        "pub mod parse;\n\n/// What parsing can refuse.\npub enum Refusal {\n    /// The input is empty.\n    Empty,\n    /// The input holds a character outside the grammar.\n    Unexpected(char),\n}\n",
+        "pub mod parse;\n\n/// What parsing can refuse.\npub enum Refusal {\n    /// The input is empty.\n    Empty,\n    Blank,\n    /// The input holds a character outside the grammar.\n    Unexpected(char),\n}\n",
     );
     repo.commit("refuse unexpected characters");
 
     assert_eq!(
         lines(&scan(&repo, &base)),
-        [
-            ("fixture::Refusal".to_owned(), "docs/guide.md".to_owned(), 7),
-            ("fixture::Refusal".to_owned(), "src/parse.rs".to_owned(), 16),
-        ]
+        [(
+            "fixture::Refusal".to_owned(),
+            "docs/guide.md".to_owned(),
+            11
+        )]
     );
 }
 
@@ -491,7 +493,7 @@ fn a_changed_variant_beside_an_added_one_reports_every_mention() {
     let (repo, base) = refusals();
     repo.write(
         "src/lib.rs",
-        "pub mod parse;\n\n/// What parsing can refuse.\npub enum Refusal {\n    /// The input is empty.\n    Empty { at: usize },\n    Unexpected(char),\n}\n",
+        "pub mod parse;\n\n/// What parsing can refuse.\npub enum Refusal {\n    /// The input is empty.\n    Empty { at: usize },\n    Blank,\n    Unexpected(char),\n}\n",
     );
     repo.commit("place empty inputs");
 
@@ -500,6 +502,11 @@ fn a_changed_variant_beside_an_added_one_reports_every_mention() {
         [
             ("fixture::Refusal".to_owned(), "docs/guide.md".to_owned(), 3),
             ("fixture::Refusal".to_owned(), "docs/guide.md".to_owned(), 7),
+            (
+                "fixture::Refusal".to_owned(),
+                "docs/guide.md".to_owned(),
+                11
+            ),
             ("fixture::Refusal".to_owned(), "src/parse.rs".to_owned(), 7),
             ("fixture::Refusal".to_owned(), "src/parse.rs".to_owned(), 16),
             (
@@ -560,26 +567,26 @@ fn reordered_variants_report_though_one_was_added() {
 }
 
 #[test]
-fn an_added_struct_field_reports_only_sections_naming_a_field() {
+fn an_added_struct_field_reports_only_sections_naming_two_fields() {
     let repo = Repo::new();
     repo.write(
         "src/lib.rs",
-        "pub struct Config {\n    pub name: String,\n}\n",
+        "pub struct Config {\n    pub name: String,\n    pub path: String,\n}\n",
     );
     repo.write(
         "README.md",
-        "# Setup\n\nBuild a `Config` first.\n\n## Fields\n\nA `Config` holds its `name`.\n",
+        "# Setup\n\nBuild a `Config` first.\n\n## Name\n\nA `Config` holds its `name`.\n\n## Fields\n\nA `Config` holds its `name` and its `path`.\n",
     );
     let base = repo.commit("config");
     repo.write(
         "src/lib.rs",
-        "pub struct Config {\n    pub port: u16,\n    pub name: String,\n}\n",
+        "pub struct Config {\n    pub port: u16,\n    pub name: String,\n    pub path: String,\n}\n",
     );
     repo.commit("add a port");
 
     assert_eq!(
         lines(&scan(&repo, &base)),
-        [("fixture::Config".to_owned(), "README.md".to_owned(), 7)]
+        [("fixture::Config".to_owned(), "README.md".to_owned(), 11)]
     );
 }
 
@@ -601,7 +608,7 @@ fn a_field_added_to_a_struct_declared_under_two_cfgs_counts_its_places_across_bo
         repo.write("src/lib.rs", &configs(same, other));
         repo.write(
             "README.md",
-            "# Setup\n\nBuild a `Config` first.\n\n## Fields\n\nA `Config` holds its `name`.\n",
+            "# Setup\n\nBuild a `Config` first.\n\n## Fields\n\nA `Config` holds its `name` and its `path`.\n",
         );
         let base = repo.commit("config");
         repo.write("src/lib.rs", &configs(&added(same), &added(other)));
@@ -612,7 +619,8 @@ fn a_field_added_to_a_struct_declared_under_two_cfgs_counts_its_places_across_bo
 }
 
 #[test]
-fn an_added_field_beside_an_accessor_sharing_a_field_name_reports_only_sections_naming_a_field() {
+fn an_added_field_beside_an_accessor_sharing_a_field_name_reports_only_sections_naming_two_fields()
+{
     let accessor =
         "impl Config {\n    pub fn name(&self) -> &str {\n        &self.name\n    }\n}\n";
     let config = |fields: &str| format!("pub struct Config {{\n{fields}}}\n");
@@ -620,11 +628,14 @@ fn an_added_field_beside_an_accessor_sharing_a_field_name_reports_only_sections_
     for (lib, module) in [
         (
             String::new(),
-            format!("{}{accessor}", config("    name: String,\n")),
+            format!(
+                "{}{accessor}",
+                config("    name: String,\n    path: String,\n")
+            ),
         ),
         (
             format!("pub use config::Config;\n{accessor}"),
-            config("    name: String,\n"),
+            config("    name: String,\n    path: String,\n"),
         ),
     ] {
         let repo = Repo::new();
@@ -632,7 +643,7 @@ fn an_added_field_beside_an_accessor_sharing_a_field_name_reports_only_sections_
         repo.write("src/config.rs", &module);
         repo.write(
             "README.md",
-            "# Setup\n\nBuild a `Config` first.\n\n## Fields\n\nA `Config` holds its `name`.\n",
+            "# Setup\n\nBuild a `Config` first.\n\n## Fields\n\nA `Config` holds its `name` and its `path`.\n",
         );
         let base = repo.commit("config");
         repo.write(
@@ -664,17 +675,20 @@ fn an_added_field_beside_a_changed_accessor_sharing_a_field_name_is_still_an_add
     let repo = Repo::new();
     repo.write(
         "src/lib.rs",
-        &config("    name: String,\n", "&str {\n        &self.name\n    }"),
+        &config(
+            "    name: String,\n    path: String,\n",
+            "&str {\n        &self.name\n    }",
+        ),
     );
     repo.write(
         "README.md",
-        "# Setup\n\nBuild a `Config` first.\n\n## Fields\n\nA `Config` holds its `name`.\n",
+        "# Setup\n\nBuild a `Config` first.\n\n## Fields\n\nA `Config` holds its `name` and its `path`.\n",
     );
     let base = repo.commit("config");
     repo.write(
         "src/lib.rs",
         &config(
-            "    port: u16,\n    name: String,\n",
+            "    port: u16,\n    name: String,\n    path: String,\n",
             "&[u8] {\n        self.name.as_bytes()\n    }",
         ),
     );
@@ -688,10 +702,10 @@ fn an_added_field_beside_a_changed_accessor_sharing_a_field_name_is_still_an_add
 
 /// What the scan reports after the `Config` of module `config` goes from `fields` to `now`,
 /// where the sibling module `setup` and the child module `config::defaults` both name
-/// `Config` beside `port` in a doc comment.
+/// `Config` beside `port` and `name` in a doc comment.
 fn beside_a_port(fields: &str, now: &str) -> Vec<(String, String, usize)> {
     let config = |fields: &str| format!("pub mod defaults;\n\npub struct Config {{\n{fields}}}\n");
-    let doc = "/// Builds a [`Config`](crate::config::Config) listening on its `port`.\npub fn build() {}\n";
+    let doc = "/// Builds a [`Config`](crate::config::Config) listening on its `port` under its `name`.\npub fn build() {}\n";
     let repo = Repo::new();
     repo.write("src/lib.rs", "pub mod config;\npub mod setup;\n");
     repo.write("src/config.rs", &config(fields));
@@ -787,7 +801,6 @@ fn markdown_counts_a_change_to_a_field_no_pub_reaches_only_beside_a_field_name()
             format!("    pub(crate) shapes: u16,\n{binding}"),
             binding.to_owned(),
         ),
-        (binding.to_owned(), format!("    shapes: u16,\n{binding}")),
     ] {
         assert_eq!(
             guided_target(&fields, &now),
@@ -795,6 +808,10 @@ fn markdown_counts_a_change_to_a_field_no_pub_reaches_only_beside_a_field_name()
             "{fields:?} to {now:?}"
         );
     }
+    assert_eq!(
+        guided_target(binding, &format!("    shapes: u16,\n{binding}")),
+        []
+    );
     let every = [guide(3), guide(7), guide(11), guide(15)];
     for (fields, now) in [
         (
@@ -900,34 +917,18 @@ fn grown_database(items: &str) -> Vec<(String, String, usize)> {
 }
 
 #[test]
-fn items_added_to_a_trait_report_beside_two_items_or_beside_one_without_a_default() {
-    let guide = |line| {
-        (
-            "fixture::database::Database".to_owned(),
-            "docs/guide.md".to_owned(),
-            line,
-        )
-    };
-    assert_eq!(
-        grown_database(
-            "\n    fn name(&self) -> &str {\n        \"\"\n    }\n\n    const LIMIT: usize = 100;\n"
-        ),
-        [guide(7)]
-    );
-    assert_eq!(
-        grown_database(
-            "\n    fn name(&self) -> &str {\n        \"\"\n    }\n\n    const LIMIT: usize;\n"
-        ),
-        [
-            guide(3),
-            guide(7),
-            (
-                "fixture::database::Database".to_owned(),
-                "src/read.rs".to_owned(),
-                3
-            ),
-        ]
-    );
+fn items_added_to_a_trait_report_only_sections_naming_two_items() {
+    let listing = [(
+        "fixture::database::Database".to_owned(),
+        "docs/guide.md".to_owned(),
+        7,
+    )];
+    for items in [
+        "\n    fn name(&self) -> &str {\n        \"\"\n    }\n\n    const LIMIT: usize = 100;\n",
+        "\n    fn name(&self) -> &str;\n\n    const LIMIT: usize;\n\n    type Row;\n",
+    ] {
+        assert_eq!(grown_database(items), listing, "{items:?}");
+    }
 }
 
 #[test]
