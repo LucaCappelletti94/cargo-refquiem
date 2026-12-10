@@ -868,20 +868,65 @@ fn backends() -> (Repo, String) {
     (repo, base)
 }
 
-#[test]
-fn an_item_added_to_a_trait_reports_only_sections_naming_an_item() {
-    let (repo, base) = backends();
+/// What the scan reports after the `Database` trait, which has `tables` and `views`, gains
+/// `items`, where a doc comment and a guide's first section name one of its items and the
+/// guide's second section names both.
+fn grown_database(items: &str) -> Vec<(String, String, usize)> {
+    let database = |items: &str| {
+        format!(
+            "pub trait Database {{\n    fn tables(&self) -> Vec<String>;\n\n    fn views(&self) -> Vec<String>;\n{items}}}\n"
+        )
+    };
+    let repo = Repo::new();
+    repo.write("src/lib.rs", "pub mod database;\npub mod read;\n");
+    repo.write("src/database.rs", &database(""));
     repo.write(
-        "src/lib.rs",
-        &backend(
-            "    /// Whether the backend refuses writes.\n    fn read_only(&self) -> bool {\n        false\n    }\n\n    /// Runs `query`.\n    fn run(&self, query: &str) -> u32;\n\n    /// The rows a query may return.\n    const LIMIT: usize = 100;\n",
-        ),
+        "src/read.rs",
+        "use crate::database::Database;\n\
+         \n\
+         /// Reads the rows of a [`Database`], skipping the views [`Database::tables`] leaves out.\n\
+         pub fn read() {}\n",
     );
-    repo.commit("read-only backends");
+    repo.write(
+        "docs/guide.md",
+        "# Reading\n\nA `Database` lists its tables through `tables`.\n\n## Listing\n\nA `Database` offers `tables` and `views`.\n",
+    );
+    let base = repo.commit("databases");
+    repo.write("src/database.rs", &database(items));
+    repo.commit(items);
+    let mut reported = lines(&scan(&repo, &base));
+    reported.retain(|(path, _, _)| path == "fixture::database::Database");
+    reported
+}
 
+#[test]
+fn items_added_to_a_trait_report_beside_two_items_or_beside_one_without_a_default() {
+    let guide = |line| {
+        (
+            "fixture::database::Database".to_owned(),
+            "docs/guide.md".to_owned(),
+            line,
+        )
+    };
     assert_eq!(
-        lines(&scan(&repo, &base)),
-        [("fixture::Backend".to_owned(), "docs/guide.md".to_owned(), 7)]
+        grown_database(
+            "\n    fn name(&self) -> &str {\n        \"\"\n    }\n\n    const LIMIT: usize = 100;\n"
+        ),
+        [guide(7)]
+    );
+    assert_eq!(
+        grown_database(
+            "\n    fn name(&self) -> &str {\n        \"\"\n    }\n\n    const LIMIT: usize;\n"
+        ),
+        [
+            guide(3),
+            guide(7),
+            (
+                "fixture::database::Database".to_owned(),
+                "src/read.rs".to_owned(),
+                3
+            ),
+        ]
     );
 }
 
