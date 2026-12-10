@@ -48,13 +48,15 @@ struct Slot {
     name: Sym,
     then: Option<Member>,
     now: Option<Member>,
+    /// Whether head declares it a trait item with a default, which no implementor has to write.
+    defaulted: bool,
 }
 
 /// What text in a module sees of a changed item's change.
 pub(crate) enum Seen<'c> {
     /// Nothing, as every member the range added, changed, moved or removed is out of reach.
     Nothing,
-    /// A change text describes only beside the name of a member it reaches at either end of
+    /// A change text describes only beside the names of members it reaches at either end of
     /// the range, those [`Members`] yields. Members added beside the ones it reaches make one,
     /// and so does a change to members no `pub` reaches for text outside every module.
     Beside(Members<'c>),
@@ -68,6 +70,19 @@ pub(crate) struct Members<'c> {
     framed: &'c Framed,
     slots: std::slice::Iter<'c, Slot>,
     module: Option<&'c [Sym]>,
+    /// Whether text describes the change only beside two of them, as a trait that gained
+    /// only items with defaults leaves true any text describing one item it already had.
+    listed: bool,
+}
+
+impl Members<'_> {
+    /// Whether `names` holds enough of them to describe the change.
+    pub(crate) fn named_in(mut self, names: &HashSet<Sym>) -> bool {
+        let Some(first) = self.find(|member| names.contains(member)) else {
+            return false;
+        };
+        !self.listed || self.any(|member| member != first && names.contains(&member))
+    }
 }
 
 impl Iterator for Members<'_> {
@@ -220,13 +235,17 @@ impl Changed {
             return Seen::Changed;
         };
         let mut beside = false;
+        let mut required = false;
         let mut last = 0;
         for slot in &framed.members {
             if !framed.reaches(slot, module) {
                 continue;
             }
             match (slot.then, slot.now) {
-                (None, Some(_)) => beside = true,
+                (None, Some(_)) => {
+                    beside = true;
+                    required |= !slot.defaulted;
+                }
                 (Some(then), Some(now))
                     if then.shape == now.shape
                         && (!framed.ordered
@@ -247,6 +266,7 @@ impl Changed {
             framed,
             slots: framed.members.iter(),
             module,
+            listed: !framed.ordered && !required,
         })
     }
 
@@ -317,9 +337,11 @@ fn framed(
                 name,
                 then: None,
                 now: None,
+                defaulted: false,
             });
             if at_head {
                 slot.now = Some(member);
+                slot.defaulted = has_default(interner.kind(id), definition);
             } else {
                 slot.then = Some(member);
             }
@@ -352,6 +374,15 @@ fn member(owner: ItemKind, kind: ItemKind, definition: &Definition) -> Option<Me
             reach: Reach::Owner,
         }),
         _ => definition.member,
+    }
+}
+
+/// Whether a trait item of kind `kind` saying `definition` carries a default.
+fn has_default(kind: ItemKind, definition: &Definition) -> bool {
+    match kind {
+        ItemKind::Method => definition.body != 0,
+        ItemKind::AssociatedConst => definition.value != 0,
+        _ => false,
     }
 }
 
