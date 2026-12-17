@@ -1721,32 +1721,53 @@ impl Indexer {
             }
             self.grow(&mut tree);
         }
-        // A source among the paths reaches mentions only through the copies above, unless it is
-        // itself a re-export of an outside source, whose members no copy carries.
+        let reexports = self.outside_reexports(uses, &use_sites, crates, paths, &origins);
+        (reexports, origins)
+    }
+
+    /// The re-exports of sources outside `paths`, which no copy carries members of, with every
+    /// alias, copy or glob standing for one of them.
+    fn outside_reexports(
+        &self,
+        uses: &[&UseDecl],
+        use_sites: &[UseSite],
+        crates: &[Sym],
+        paths: &HashSet<PathId>,
+        origins: &HashMap<PathId, PathId>,
+    ) -> Reexports {
         let mut reexports = Reexports::new();
-        let mut inside = Vec::new();
-        for ((module, source, name, _), site) in uses.iter().zip(&use_sites) {
+        let mut globs = Vec::new();
+        for ((module, source, name, _), site) in uses.iter().zip(use_sites) {
             let target = site.target.or_else(|| {
                 self.resolve_use(module, source, crates, paths)
                     .and_then(|(resolved, _)| self.interner.find_path(&resolved))
                     .filter(|id| paths.contains(id))
             });
-            let mut alias = module.clone();
-            alias.extend(*name);
-            match target {
-                Some(target) if name.is_some() => inside.push((alias, source, target)),
-                Some(_) => {}
-                None => reexports.entry(alias).or_default().push(source.clone()),
+            match (target, name) {
+                (None, _) => {
+                    let mut alias = module.clone();
+                    alias.extend(*name);
+                    reexports.entry(alias).or_default().push(source.clone());
+                }
+                (Some(target), None) => globs.push((module.as_slice(), target)),
+                (Some(_), Some(_)) => {}
             }
         }
-        while let Some(at) = inside
-            .iter()
-            .position(|(_, _, target)| reexports.contains_key(self.interner.segments(*target)))
-        {
-            let (alias, source, _) = inside.swap_remove(at);
-            reexports.entry(alias).or_default().push(source.clone());
+        while !reexports.is_empty() {
+            let interner = &self.interner;
+            let links = origins
+                .iter()
+                .map(|(&id, &declared)| (interner.segments(id), declared))
+                .chain(globs.iter().copied());
+            let mut grew = false;
+            for (alias, origin) in links {
+                grew |= stand_for_reexport(&mut reexports, alias, interner.segments(origin));
+            }
+            if !grew {
+                break;
+            }
         }
-        (reexports, origins)
+        reexports
     }
 
     /// Copies below each lend's owner the members its source has, once both are among `paths`.
@@ -2324,6 +2345,28 @@ fn on_chain(links: &[(PathId, usize)], mut tip: usize, origin: PathId) -> bool {
         tip = before;
     }
     false
+}
+
+/// Maps `alias` to `origin` and the sources of `origin`'s re-export, when it has one,
+/// returning whether that added any.
+fn stand_for_reexport(reexports: &mut Reexports, alias: &[Sym], origin: &[Sym]) -> bool {
+    if alias == origin {
+        return false;
+    }
+    let Some(sources) = reexports.get(origin) else {
+        return false;
+    };
+    let known = reexports.get(alias);
+    let missing: Vec<Vec<Sym>> = std::iter::once(origin)
+        .chain(sources.iter().map(Vec::as_slice))
+        .filter(|path| !known.is_some_and(|known| known.iter().any(|source| source == path)))
+        .map(<[Sym]>::to_vec)
+        .collect();
+    if missing.is_empty() {
+        return false;
+    }
+    reexports.entry(alias.to_vec()).or_default().extend(missing);
+    true
 }
 
 /// The declared path `id` stands for, given the alias and copy `origins`.
