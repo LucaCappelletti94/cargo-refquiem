@@ -23,8 +23,12 @@ pub(crate) struct Index {
     pub(crate) paths: HashSet<PathId>,
     /// False when a manifest or a reachable file could not be read as Rust or TOML.
     pub(crate) complete: bool,
-    /// The module each Rust file of the snapshot was reached as, first reach winning.
-    pub(crate) file_modules: HashMap<String, Vec<Sym>>,
+    /// At head, the module each Rust file was reached as, first reach winning.
+    pub(crate) file_modules: HashMap<String, FileModule>,
+    /// How many leading segments of each declared path name the module whose descendants
+    /// alone reach it by name, zero for a path every module reaches, the widest declaration
+    /// of a path winning.
+    pub(crate) scopes: HashMap<PathId, usize>,
     /// Identifiers that item-position macros may turn into items, per module.
     pub(crate) alive: HashMap<PathId, HashSet<Sym>>,
     /// The library crate names.
@@ -57,6 +61,28 @@ pub(crate) struct Index {
     pub(crate) reexports: Reexports,
 }
 
+/// The module a Rust file is read as, with the `mod` items it holds.
+pub(crate) struct FileModule {
+    module: Vec<Sym>,
+    /// Where each `mod` item starts and ends in the file, with the module it declares, each
+    /// before the ones it holds.
+    mod_items: Rc<[ModSpan]>,
+}
+
+/// Where a `mod` item starts and ends in its file, with the module it declares.
+type ModSpan = ((usize, usize), Box<[Sym]>);
+
+impl FileModule {
+    /// The module the text at byte `offset` of the file is written in.
+    pub(crate) fn at(&self, offset: usize) -> &[Sym] {
+        self.mod_items
+            .iter()
+            .rev()
+            .find(|((start, end), _)| (*start..*end).contains(&offset))
+            .map_or(&self.module, |(_, module)| module)
+    }
+}
+
 impl Index {
     /// The item path `id` stands for, itself when declared, else the declared path its
     /// re-export, alias copy or lent member stands for.
@@ -65,6 +91,15 @@ impl Index {
             return id;
         }
         self.origins.get(&id).copied().unwrap_or(id)
+    }
+
+    /// The module whose descendants alone reach `id` by name, empty when every module does. A
+    /// re-export or alias copy reaches no further than the item it stands for.
+    pub(crate) fn scope<'i>(&self, id: PathId, interner: &'i Interner) -> &'i [Sym] {
+        let origin = self.origin(id);
+        self.scopes
+            .get(&origin)
+            .map_or(&[], |&len| &interner.segments(origin)[..len])
     }
 }
 
@@ -88,6 +123,10 @@ struct Contribution {
     paths: Vec<PathId>,
     /// The line of each of `paths`, in the same order.
     lines: Vec<u32>,
+    /// The [`Index::scopes`] entry of each of `paths`, in the same order.
+    scopes: Vec<usize>,
+    /// Its `mod` items, each before the ones it holds.
+    mod_items: Rc<[ModSpan]>,
     /// Paths declared without `pub`, among them the private modules kept when only public
     /// items count.
     hidden: Vec<PathId>,
@@ -802,7 +841,10 @@ impl Indexer {
                     continue;
                 }
                 if head && !index.file_modules.contains_key(&visit.file) {
-                    let module = self.interner.segments(visit.module).to_vec();
+                    let module = FileModule {
+                        module: self.interner.segments(visit.module).to_vec(),
+                        mod_items: Rc::clone(&contribution.mod_items),
+                    };
                     index.file_modules.insert(visit.file.clone(), module);
                 }
                 absorb(&contribution, index, &mut stack);
@@ -1158,16 +1200,18 @@ impl Indexer {
             let path = self.within(&module, &decl.path);
             let id = self.interner.path(&path, decl.kind);
             if decl.kind == ItemKind::Trait {
-                out.declared_traits.push((id, decl.public));
+                out.declared_traits.push((id, decl.is_public()));
             }
-            if decl.public {
+            if decl.is_public() {
                 out.exposed.push(id);
             } else {
                 out.hidden.push(id);
             }
-            if counts(decl.public) || decl.kind == ItemKind::Module {
+            if counts(decl.is_public()) || decl.kind == ItemKind::Module {
                 out.paths.push(id);
                 out.lines.push(decl.line);
+                out.scopes
+                    .push(decl.reach.scope(module.len() + decl.depth).unwrap_or(0));
                 out.signatures
                     .extend(decl.signature.as_deref().map(|s| (id, Rc::from(s))));
                 out.definitions
@@ -1181,8 +1225,14 @@ impl Indexer {
             let id = self.interner.path(&[module[0], name], ItemKind::Macro);
             out.paths.push(id);
             out.lines.push(rules.line);
+            out.scopes.push(0);
             out.exposed.push(id);
         }
+        out.mod_items = items
+            .mod_items
+            .iter()
+            .map(|item| (item.span, self.within(&module, &item.module).into()))
+            .collect();
         out.visits = self.visits(visit, &module, items);
         for u in items.uses.iter().filter(|u| counts(u.public)) {
             let name = u.name.as_deref().map(|n| self.interner.sym(n));
@@ -1273,16 +1323,25 @@ impl Indexer {
                 .map(|path| imported(imports, &within, self.syms(path)));
             let mut members = Vec::new();
             for member in &block.items {
-                if member.public || !public_only {
+                if member.is_public() || !public_only {
                     base.push(self.interner.sym(&member.name));
                     let id = self.interner.path(&base, member.kind);
                     out.paths.push(id);
                     out.lines.push(member.line);
+                    // Its scope as a prefix of its path, widened where the block sits apart.
+                    let scope = member.reach.scope(within.len()).map_or(0, |scope| {
+                        within[..scope]
+                            .iter()
+                            .zip(&base)
+                            .take_while(|(one, other)| one == other)
+                            .count()
+                    });
+                    out.scopes.push(scope);
                     out.signatures
                         .extend(member.signature.as_deref().map(|s| (id, Rc::from(s))));
                     out.definitions
                         .extend(member.definition.map(|definition| (id, definition)));
-                    if member.public && source.is_none() {
+                    if member.is_public() && source.is_none() {
                         out.exposed.push(id);
                     } else {
                         out.hidden.push(id);
@@ -2317,6 +2376,13 @@ fn parent(file: &str) -> &str {
 /// Adds the paths, signatures, definitions and files of `contribution` to `index` and `stack`.
 fn absorb(contribution: &Contribution, index: &mut Index, stack: &mut Vec<Rc<Visit>>) {
     index.paths.extend(contribution.paths.iter().copied());
+    for (&id, &scope) in contribution.paths.iter().zip(&contribution.scopes) {
+        index
+            .scopes
+            .entry(id)
+            .and_modify(|widest| *widest = (*widest).min(scope))
+            .or_insert(scope);
+    }
     index.signatures.extend(
         contribution
             .signatures

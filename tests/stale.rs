@@ -285,15 +285,82 @@ fn a_bare_name_in_another_crate_never_names_a_removed_private_item() {
             ),
             row("alpha::inner::refuse_cycle", "refuse_cycle", "README.md"),
             row(
-                "alpha::inner::refuse_cycle",
-                "refuse_cycle",
-                "alpha/src/sibling.rs"
-            ),
-            row(
                 "alpha::inner::retired_probe_842",
                 "retired_probe_842",
                 "alpha/tests/it.rs"
             ),
+        ]
+    );
+}
+
+/// Removed items of restricted visibility, read by their bare names inside and outside the
+/// modules their visibility reaches, across files, inline modules and a glob re-export.
+#[test]
+fn a_bare_name_outside_the_modules_a_removed_item_reaches_names_nothing() {
+    let repo = Repo::new();
+    repo.write(
+        "Cargo.toml",
+        "[package]\nname = \"alpha\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    let lib = "/// Holds `every` and `nudge_probe`.\nmod support;\nmod rules;\npub mod outer;\n\nmod inline_support {\n    fn tally_rows() {}\n    mod tests {\n        /// Checks `tally_rows`.\n        fn checks() {}\n    }\n}\n\nmod inline_rules {\n    /// Reads `tally_rows`.\n    fn reads() {}\n}\n\npub mod prelude {\n    pub use crate::outer::*;\n}\n";
+    repo.write("src/lib.rs", lib);
+    repo.write(
+        "src/support.rs",
+        "fn every() {}\npub(crate) struct Probe;\nimpl Probe {\n    fn nudge_probe(&self) {}\n}\n#[cfg(test)]\nmod tests {\n    /// Calls `every` and `nudge_probe`.\n    fn calls() {}\n}\n",
+    );
+    repo.write(
+        "src/rules.rs",
+        "/// The SQL aggregates `bool_and`, `bool_or` and `every`, unlike `support::every`.\n/// Neither `nudge_probe` nor `widen_scope`.\npub fn rules() {}\n",
+    );
+    repo.write("src/outer.rs", "pub mod inner;\nmod beside;\n");
+    repo.write("src/outer/inner.rs", "pub(super) fn widen_scope() {}\n");
+    repo.write("src/outer/beside.rs", "//! Calls `widen_scope`.\n");
+    repo.commit("restricted items");
+    repo.write("src/lib.rs", &lib.replace("    fn tally_rows() {}\n", ""));
+    repo.write(
+        "src/support.rs",
+        "pub(crate) struct Probe;\n#[cfg(test)]\nmod tests {\n    /// Calls `every` and `nudge_probe`.\n    fn calls() {}\n}\n",
+    );
+    repo.write("src/outer/inner.rs", "");
+    repo.commit("drop them");
+
+    let rows: Vec<_> = mentions(&repo.run())
+        .into_iter()
+        .map(|m| (m.0, m.1, m.2, m.3))
+        .collect();
+    let row = |path: &str, text: &str, file: &str, line: usize| {
+        (path.to_owned(), text.to_owned(), file.to_owned(), line)
+    };
+    assert_eq!(
+        rows,
+        [
+            row(
+                "alpha::inline_support::tally_rows",
+                "tally_rows",
+                "src/lib.rs",
+                8
+            ),
+            row(
+                "alpha::outer::inner::widen_scope",
+                "widen_scope",
+                "src/outer/beside.rs",
+                1
+            ),
+            row(
+                "alpha::support::Probe::nudge_probe",
+                "nudge_probe",
+                "src/lib.rs",
+                1
+            ),
+            row(
+                "alpha::support::Probe::nudge_probe",
+                "nudge_probe",
+                "src/support.rs",
+                4
+            ),
+            row("alpha::support::every", "every", "src/lib.rs", 1),
+            row("alpha::support::every", "every", "src/support.rs", 4),
+            row("alpha::support::every", "support::every", "src/rules.rs", 1),
         ]
     );
 }

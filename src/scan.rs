@@ -91,9 +91,9 @@ struct IndexedRange {
     boundary: HashMap<ObjectId, Option<HashSet<PathId>>>,
     /// What the asked starting revision declares, empty when none was asked.
     start_definitions: HashMap<PathId, Definition>,
-    /// The paths some tree has where head lacks them, which no such tree reaches by their name
-    /// from outside their crate.
-    private: HashSet<PathId>,
+    /// The paths some tree has where head lacks them that only text inside a module reaches by
+    /// their bare name, with that module.
+    scopes: HashMap<PathId, Box<[Sym]>>,
 }
 
 struct Suggestable {
@@ -316,7 +316,7 @@ fn walked(
         &entries,
         &indexer.crates,
         &rooted,
-        &walk.private,
+        &walk.scopes,
     );
     matcher.add_vocabulary(&config.allow);
     let filter = filter(
@@ -766,6 +766,7 @@ fn index_range(
     let mut start_definitions = HashMap::new();
     let mut states = States::default();
     let mut exposed = HashSet::new();
+    let mut widest: HashMap<PathId, Vec<Sym>> = HashMap::new();
     let mut first_seen: HashMap<PathId, usize> = HashMap::new();
     // Head's paths by table position, an id interned after head reading as absent.
     let head_at =
@@ -804,6 +805,7 @@ fn index_range(
             if reachable.contains(&named(path)) {
                 exposed.insert(path);
             }
+            widen(&mut widest, path, index.scope(path, interner));
             Some(path)
         });
         let next = states.add_tree(missing, index.complete);
@@ -837,17 +839,48 @@ fn index_range(
         });
         boundary.insert(parent, missing);
     }
-    let private = states
-        .paths()
-        .filter(|path| !exposed.contains(path))
-        .collect();
     Ok(IndexedRange {
         states,
         first_seen,
         boundary,
         start_definitions,
-        private,
+        scopes: restricted(widest, &exposed, &indexer.interner),
     })
+}
+
+/// Widens the module whose descendants alone reach `path` by name in `widest` to cover `scope`
+/// too, the first scope of a path standing as it is.
+fn widen(widest: &mut HashMap<PathId, Vec<Sym>>, path: PathId, scope: &[Sym]) {
+    match widest.get_mut(&path) {
+        Some(wide) => {
+            let shared = wide.iter().zip(scope).take_while(|(a, b)| a == b).count();
+            wide.truncate(shared);
+        }
+        None => {
+            widest.insert(path, scope.to_vec());
+        }
+    }
+}
+
+/// The paths of `widest` that only a module's descendants reach by name, with that module. A
+/// path not `exposed` by name outside its crate stays inside the crate.
+fn restricted(
+    widest: HashMap<PathId, Vec<Sym>>,
+    exposed: &HashSet<PathId>,
+    interner: &Interner,
+) -> HashMap<PathId, Box<[Sym]>> {
+    widest
+        .into_iter()
+        .filter_map(|(path, scope)| {
+            if !scope.is_empty() {
+                Some((path, scope.into()))
+            } else if exposed.contains(&path) {
+                None
+            } else {
+                Some((path, interner.segments(path)[..1].into()))
+            }
+        })
+        .collect()
 }
 
 /// A name in a suppression marker of head.
@@ -1130,9 +1163,10 @@ fn find_mentions(
             _ => false,
         };
         let mut carried = None;
-        let module = head.file_modules.get(&file).map(Vec::as_slice);
+        let file_module = head.file_modules.get(&file);
         let mut sections = Sections::new(matcher, &read.mentions, &read.sections);
         for path in &read.mentions {
+            let module = file_module.map(|module| module.at(path.start));
             let mention = |uppercase| {
                 let (line, column) = text::line_column(&starts, source, path.start);
                 Mention {
@@ -1824,8 +1858,9 @@ struct Matcher<'a> {
     quoted_by_crate: &'a HashMap<Sym, HashSet<Sym>>,
     /// Removed items other than serialized spellings, by last segment, ranked.
     removed_names: HashMap<Sym, Vec<PathId>>,
-    /// The removed workspace paths no snapshot reached by their name from outside their crate.
-    private: &'a HashSet<PathId>,
+    /// The removed paths only text inside a module reaches by their bare name, with that
+    /// module.
+    scopes: &'a HashMap<PathId, Box<[Sym]>>,
     /// Removed serialized spellings, by spelling, ranked.
     removed_spellings: HashMap<Sym, Vec<PathId>>,
     /// The library crate names of head.
@@ -1852,7 +1887,7 @@ impl<'a> Matcher<'a> {
     }
     /// Builds the matcher of head and its dependencies in `shared` from the `removed` paths in
     /// their [`ranked`] order, where the `rooted` among them match only as whole paths from
-    /// their crate root, and the `private` ones were never reachable from outside their crate.
+    /// their crate root, and bare names reach the ones in `scopes` only inside their module.
     fn new(
         interner: &'a Interner,
         shared: &Shared<'a>,
@@ -1860,7 +1895,7 @@ impl<'a> Matcher<'a> {
         entries: &'a Entries<'a>,
         crates: &'a HashSet<Sym>,
         rooted: &HashSet<PathId>,
-        private: &'a HashSet<PathId>,
+        scopes: &'a HashMap<PathId, Box<[Sym]>>,
     ) -> Self {
         let head = shared.head_index;
         let dependencies = shared.dependencies;
@@ -1945,7 +1980,7 @@ impl<'a> Matcher<'a> {
             applied,
             quoted_by_crate: &head.quoted,
             removed_names,
-            private,
+            scopes,
             removed_spellings,
             libs: head.libs.iter().map(|&lib| interner.name(lib)).collect(),
             std: stdlib::layers(),
@@ -2105,8 +2140,8 @@ impl<'a> Matcher<'a> {
 
     /// Resolves a bare item or serialized name, subject to live names and vocabulary ambiguity.
     /// A serialized spelling counts only in a member whose code can name its type's crate, the
-    /// crate `own` mentions belong to coming first. A bare name in a Rust file read as `module`
-    /// names no item private to another crate.
+    /// crate `own` mentions belong to coming first. A bare name in Rust text written in
+    /// `module` names no item only modules outside it reach.
     fn stale_name(
         &self,
         word: &str,
@@ -2138,7 +2173,9 @@ impl<'a> Matcher<'a> {
             .filter(|&id| !sql || self.interner.kind(id) != ItemKind::SqlFunction)
             .filter(|&id| {
                 module.is_none_or(|module| {
-                    !self.private.contains(&id) || self.interner.segments(id)[0] == module[0]
+                    self.scopes
+                        .get(&id)
+                        .is_none_or(|scope| module.starts_with(scope))
                 })
             });
         if let Some(id) = self.pick(named, own) {

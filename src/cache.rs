@@ -12,7 +12,7 @@ use crate::HashMap;
 use crate::parse::FileItems;
 
 /// Bumped whenever [`FileItems`] or what the parser records changes.
-const SCHEMA: u32 = 27;
+const SCHEMA: u32 = 28;
 
 /// A parse outcome: the declarations, or the parser's message.
 pub(crate) type Parsed = Rc<Result<FileItems, String>>;
@@ -182,6 +182,6 @@ mod tests {
         };
         assert_eq!(item.path, ["Remembered"]);
         assert_eq!(item.kind, ItemKind::Struct);
-        assert!(item.public);
+        assert!(item.is_public());
     }
 }

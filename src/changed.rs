@@ -102,12 +102,10 @@ impl Framed {
             return true;
         };
         [slot.then, slot.now].into_iter().flatten().any(|member| {
-            let shared = match member.reach {
-                Reach::Owner => return true,
-                Reach::Up(levels) => self.declaring.len().saturating_sub(levels.into()).max(1),
-                Reach::Down(depth) => self.declaring.len().min(usize::from(depth) + 1),
-            };
-            module.starts_with(&self.declaring[..shared])
+            member
+                .reach
+                .scope(self.declaring.len())
+                .is_none_or(|shared| module.starts_with(&self.declaring[..shared]))
         })
     }
 }
