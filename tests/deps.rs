@@ -1253,6 +1253,42 @@ fn a_reexported_dependency_item_keeps_its_members_alive_under_the_alias() {
 }
 
 #[test]
+fn a_renamed_reexport_of_a_dependency_enum_keeps_its_variants_alive_from_any_module() {
+    let repo = Repo::new();
+    repo.vendor(
+        "helper",
+        "1.0.0",
+        "pub enum GeneratedPath {\n    Direct,\n    Courier,\n}\n",
+    );
+    repo.write(
+        "Cargo.toml",
+        &format!("{PACKAGE}\n[dependencies]\nhelper = \"1\"\n"),
+    );
+    repo.write(
+        "src/lib.rs",
+        "//! Settles as [`SettlePath::Courier`](crate::paths::SettlePath::Courier).\n\npub mod paths;\n",
+    );
+    repo.write(
+        "src/paths.rs",
+        "pub enum SettlePath {\n    Direct,\n    Courier,\n    Restore,\n}\n",
+    );
+    repo.lock();
+    repo.commit("own settle path");
+    repo.write(
+        "src/paths.rs",
+        "pub use helper::GeneratedPath as SettlePath;\n",
+    );
+    repo.write(
+        "README.md",
+        "`paths::SettlePath::Direct` and `SettlePath::Restore`\n",
+    );
+    repo.commit("re-export the helper's");
+
+    let rows: Vec<String> = found_by_path(&repo).into_iter().map(|m| m.5).collect();
+    assert_eq!(rows, ["SettlePath::Restore"]);
+}
+
+#[test]
 fn a_bare_name_goes_to_a_workspace_item_before_a_dependency_item() {
     let repo = Repo::new();
     repo.vendor("able", "0.1.0", "pub struct Gadget;\n");
