@@ -1208,12 +1208,16 @@ fn mod_span(item: &syn::ItemMod) -> (usize, usize) {
         .map(|span| span.byte_range().start)
         .min()
         .unwrap_or_default();
-    let end = match (&item.content, &item.semi) {
-        (Some((brace, _)), _) => brace.span.close().byte_range().end,
-        (None, Some(semi)) => semi.span.byte_range().end,
-        (None, None) => item.ident.span().byte_range().end,
+    let end = match &item.content {
+        Some((brace, _)) => brace.span.close(),
+        None => {
+            item.semi
+                .as_ref()
+                .expect("a `mod` without a body ends in `;`")
+                .span
+        }
     };
-    (start, end)
+    (start, end.byte_range().end)
 }
 
 /// The name `item` declares, when it declares one.
