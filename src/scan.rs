@@ -14,7 +14,7 @@ use crate::config::{self, Category, Config, Filter, load_custom};
 use crate::definition::Definition;
 use crate::deps::{self, Removal, Scratch};
 use crate::git::{self, Head, Snapshot, TreeSnapshot, Trees, WorkTreeSnapshot};
-use crate::index::{Index, Indexer, Reexports};
+use crate::index::{Index, Indexer};
 use crate::intern::{Interner, PathId, Sym};
 use crate::parse::SERDE_MARKER;
 use crate::text::{self, Named, PageUrl, Spelled};
@@ -1835,8 +1835,9 @@ struct Matcher<'a> {
     entries: &'a Entries<'a>,
     /// The crate names of every workspace target in any indexed snapshot.
     crates: &'a HashSet<Sym>,
-    /// The re-exports of head with the sources they stand for.
-    reexports: &'a Reexports,
+    /// The sources head's re-exports stand for, by every suffix of each re-export's path, as a
+    /// mention may spell it from any module.
+    reexports: HashMap<Box<[Sym]>, Vec<Box<[Sym]>>>,
 }
 
 impl<'a> Matcher<'a> {
@@ -1886,6 +1887,18 @@ impl<'a> Matcher<'a> {
                 names.insert(segments[2]);
             } else if !kind.is_manifest_entry() {
                 names.extend(segments.last().copied());
+            }
+        }
+        let mut reexports: HashMap<Box<[Sym]>, Vec<Box<[Sym]>>> = HashMap::new();
+        for (path, sources) in &head.reexports {
+            let ends = std::iter::successors(Some(path.as_slice()), |rest| {
+                rest.get(1..).filter(|rest| !rest.is_empty())
+            });
+            for end in ends {
+                reexports
+                    .entry(Box::from(end))
+                    .or_default()
+                    .extend(sources.iter().map(|source| Box::from(source.as_slice())));
             }
         }
         let mut removed_suffixes: HashMap<Box<[Sym]>, Vec<PathId>> = HashMap::new();
@@ -1939,7 +1952,7 @@ impl<'a> Matcher<'a> {
             vocabularies: shared.vocabularies,
             entries,
             crates,
-            reexports: &head.reexports,
+            reexports,
         }
     }
 
@@ -2332,7 +2345,7 @@ impl<'a> Matcher<'a> {
             .or_else(|| first.next())
     }
 
-    /// Whether a prefix of `path` re-exports a source under which the rest of `path` is alive,
+    /// Whether a prefix of `path` ends a re-export whose source has the rest of `path` alive,
     /// which the copies below re-exports miss for a source outside the workspace.
     fn reexports_alive(&self, path: &[&str]) -> bool {
         let Some(syms) = path
