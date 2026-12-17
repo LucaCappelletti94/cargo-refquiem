@@ -75,6 +75,16 @@ impl Reach {
         let rooted = segments.first().is_some_and(|segment| is(segment, "crate"));
         Self::Down(levels(segments.len() - usize::from(rooted)))
     }
+
+    /// How many leading segments of the module it counts from, `declaring` segments long, name
+    /// the module whose descendants alone it reaches, `None` when it reaches as far as its owner.
+    pub(crate) fn scope(self, declaring: usize) -> Option<usize> {
+        match self {
+            Self::Owner => None,
+            Self::Up(levels) => Some(declaring.saturating_sub(levels.into()).max(1)),
+            Self::Down(depth) => Some(declaring.min(usize::from(depth) + 1)),
+        }
+    }
 }
 
 impl Definition {

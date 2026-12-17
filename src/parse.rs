@@ -47,6 +47,8 @@ pub(crate) struct FileItems {
     pub(crate) applied: Vec<Applied>,
     /// The derive and attribute procedural macros the file defines, by name.
     pub(crate) proc_macros: Vec<String>,
+    /// Every `mod` item, each before the ones it holds.
+    pub(crate) mod_items: Vec<ModItem>,
 }
 
 impl FileItems {
@@ -69,6 +71,7 @@ impl FileItems {
             .for_each(|r| nest(&mut r.module));
         self.lends.iter_mut().for_each(|l| nest(&mut l.module));
         self.applied.iter_mut().for_each(|a| nest(&mut a.path));
+        self.items.iter_mut().for_each(|d| d.depth += prefix.len());
     }
 }
 
@@ -77,14 +80,24 @@ impl FileItems {
 pub(crate) struct Decl {
     pub(crate) path: Vec<String>,
     pub(crate) kind: ItemKind,
-    /// Whether the item is `pub`, members counting only when their owner is too.
-    pub(crate) public: bool,
+    /// The modules that can name it, a member reaching no further than its owner.
+    pub(crate) reach: Reach,
+    /// How many leading segments of `path` name the module `reach` counts from, the one
+    /// declaring the item or its owner.
+    pub(crate) depth: usize,
     /// For a function or trait method, its parameter types and return type as normalized tokens.
     pub(crate) signature: Option<String>,
     /// What it says, for an item a range can change without removing it.
     pub(crate) definition: Option<Definition>,
     /// The line of its name in the parsed text.
     pub(crate) line: u32,
+}
+
+impl Decl {
+    /// Whether the item is `pub`, members counting only when their owner is too.
+    pub(crate) fn is_public(&self) -> bool {
+        self.reach == Reach::Owner
+    }
 }
 
 /// An impl block, inherent or of a trait.
@@ -106,12 +119,21 @@ pub(crate) struct Impl {
 pub(crate) struct ImplMember {
     pub(crate) name: String,
     pub(crate) kind: ItemKind,
-    pub(crate) public: bool,
+    /// The modules that can name it, counted from the module of its impl block, as far as the
+    /// trait for an item of a trait impl.
+    pub(crate) reach: Reach,
     /// An inherent method's signature.
     pub(crate) signature: Option<String>,
     pub(crate) definition: Option<Definition>,
     /// The line of its name.
     pub(crate) line: u32,
+}
+
+impl ImplMember {
+    /// Whether the item is visible wherever its type is, as `pub` or as an item of a trait impl.
+    pub(crate) fn is_public(&self) -> bool {
+        self.reach == Reach::Owner
+    }
 }
 
 /// A named import, type alias or glob re-export.
@@ -126,6 +148,16 @@ pub(crate) struct Use {
     pub(crate) public: bool,
     /// The line of the name it creates, or of the `*` of a glob.
     pub(crate) line: u32,
+}
+
+/// A `mod` item, its attributes and doc comments included, which text inside reads as
+/// written in the module it declares.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct ModItem {
+    /// The module it declares, below the file's module.
+    pub(crate) module: Vec<String>,
+    /// Where it starts and ends in the file, in bytes.
+    pub(crate) span: (usize, usize),
 }
 
 /// A `mod name;` declaration.
@@ -217,6 +249,10 @@ pub(crate) fn parse(source: &str) -> Result<FileItems, String> {
                 source: source.get(skipped..).unwrap_or_default(),
             };
             collector.items(&file.items);
+            for item in &mut collector.out.mod_items {
+                item.span.0 += skipped;
+                item.span.1 += skipped;
+            }
             collector.out
         })
         .map_err(|error| error_message(&error));
@@ -238,6 +274,8 @@ pub(crate) fn parse_expansion(source: &str) -> Result<FileItems, String> {
             let item: Item = input.parse()?;
             collector.items(std::slice::from_ref(&item));
         }
+        // Positions in an expansion's text name no place in a file.
+        collector.out.mod_items.clear();
         Ok(collector.out)
     })
     .parse_str(source)
@@ -253,9 +291,9 @@ fn error_message(error: &syn::Error) -> String {
     format!("{}:{}: {error}", start.line, start.column + 1)
 }
 
-/// A member of an item: its name, kind, whether it is `pub`, its serialized spellings and the
-/// line of its name.
-type Member = (String, ItemKind, bool, Vec<String>, u32);
+/// A member of an item: its name, kind, the modules that can name it, its serialized spellings
+/// and the line of its name.
+type Member = (String, ItemKind, Reach, Vec<String>, u32);
 
 /// Walks a file's items, tracking the enclosing inline modules.
 struct Collector<'s> {
@@ -410,10 +448,11 @@ impl Collector<'_> {
     }
 
     fn decl(&mut self, ident: &syn::Ident, kind: ItemKind, vis: &Visibility) {
-        self.push(&[&ident.to_string()], kind, is_pub(vis), line(ident));
+        self.push(&[&ident.to_string()], kind, Reach::of(vis), line(ident));
     }
 
-    fn push(&mut self, names: &[&str], kind: ItemKind, public: bool, line: u32) {
+    /// Declares `names` below the current module, which `reach` counts from.
+    fn push(&mut self, names: &[&str], kind: ItemKind, reach: Reach, line: u32) {
         if names.contains(&"_") {
             return;
         }
@@ -421,7 +460,8 @@ impl Collector<'_> {
         self.out.items.push(Decl {
             path,
             kind,
-            public,
+            reach,
+            depth: self.module.len(),
             signature: None,
             definition: None,
             line,
@@ -553,27 +593,31 @@ impl Collector<'_> {
         members: Vec<Member>,
         line: u32,
     ) {
-        let public = is_pub(vis);
-        self.push(&[name], kind, public, line);
-        for (member, member_kind, member_public, spellings, line) in members {
-            let public = public && member_public;
-            self.push(&[name, &member], member_kind, public, line);
-            self.spellings(&[name, &member], &spellings, public, line);
+        let reach = Reach::of(vis);
+        self.push(&[name], kind, reach, line);
+        for (member, member_kind, member_reach, spellings, line) in members {
+            let reach = if member_reach == Reach::Owner {
+                reach
+            } else {
+                member_reach
+            };
+            self.push(&[name, &member], member_kind, reach, line);
+            self.spellings(&[name, &member], &spellings, reach, line);
         }
     }
 
     /// Declares the serialized `spellings` of the member at `owner`, below a marker path so
     /// re-exports carry them like any other member.
-    fn spellings(&mut self, owner: &[&str], spellings: &[String], public: bool, line: u32) {
+    fn spellings(&mut self, owner: &[&str], spellings: &[String], reach: Reach, line: u32) {
         if spellings.is_empty() {
             return;
         }
         let mut names = owner.to_vec();
         names.push(SERDE_MARKER);
-        self.push(&names, ItemKind::Serialized, public, line);
+        self.push(&names, ItemKind::Serialized, reach, line);
         for spelling in spellings {
             names.push(spelling);
-            self.push(&names, ItemKind::Serialized, public, line);
+            self.push(&names, ItemKind::Serialized, reach, line);
             names.pop();
         }
     }
@@ -587,7 +631,13 @@ impl Collector<'_> {
             .map(|v| {
                 let variant = v.ident.to_string();
                 let spellings = container.variant(strip_raw(&variant), &v.attrs);
-                (variant, ItemKind::Variant, true, spellings, line(&v.ident))
+                (
+                    variant,
+                    ItemKind::Variant,
+                    Reach::Owner,
+                    spellings,
+                    line(&v.ident),
+                )
             })
             .collect();
         self.owner(
@@ -602,7 +652,7 @@ impl Collector<'_> {
         for (ident, definition) in self.definer().variants(item) {
             self.define(&[&name, &ident.to_string()], ItemKind::Variant, definition);
         }
-        let public = is_pub(&item.vis);
+        let reach = Reach::of(&item.vis);
         for variant in &item.variants {
             let Fields::Named(fields) = &variant.fields else {
                 continue;
@@ -615,14 +665,14 @@ impl Collector<'_> {
                 self.push(
                     &[&name, &variant_name, &field_name],
                     ItemKind::Field,
-                    public,
+                    reach,
                     line(ident),
                 );
                 let spellings = fields_container.field(strip_raw(&field_name), &field.attrs);
                 self.spellings(
                     &[&name, &variant_name, &field_name],
                     &spellings,
-                    public,
+                    reach,
                     line(ident),
                 );
             }
@@ -692,7 +742,13 @@ impl Collector<'_> {
         if let Some(ident) = &item.ident {
             let name = ident.to_string();
             let exported = item.attrs.iter().any(|a| a.path().is_ident("macro_export"));
-            self.push(&[&name], ItemKind::Macro, exported, line(ident));
+            // Text after an unexported definition, in any module of the crate, may invoke it.
+            let reach = if exported {
+                Reach::Owner
+            } else {
+                Reach::Down(0)
+            };
+            self.push(&[&name], ItemKind::Macro, reach, line(ident));
             self.out.macro_rules.push(MacroRules {
                 module: self.module.clone(),
                 name,
@@ -717,9 +773,13 @@ impl Collector<'_> {
         self.push(
             &[&name],
             ItemKind::Module,
-            is_pub(&item.vis),
+            Reach::of(&item.vis),
             line(&item.ident),
         );
+        self.out.mod_items.push(ModItem {
+            module: self.path(&[&name]),
+            span: mod_span(item),
+        });
         if let Some((_, items)) = &item.content {
             self.module.push(name);
             self.items(items);
@@ -789,7 +849,7 @@ impl Collector<'_> {
                 }
                 _ => continue,
             };
-            members.push((name, kind, true, Vec::new(), line(at)));
+            members.push((name, kind, Reach::Owner, Vec::new(), line(at)));
         }
         let trait_name = item.ident.to_string();
         for bound in &item.supertraits {
@@ -905,7 +965,7 @@ impl Collector<'_> {
             .map(|(ident, kind, vis, signature, definition)| ImplMember {
                 name: strip_raw(&ident.to_string()).to_owned(),
                 kind,
-                public: of_trait || is_pub(vis),
+                reach: impl_reach(of_trait, vis),
                 signature,
                 definition: Some(definition),
                 line: line(ident),
@@ -1110,12 +1170,54 @@ fn named_fields(
             Some((
                 name,
                 ItemKind::Field,
-                is_pub(&field.vis),
+                Reach::of(&field.vis),
                 spellings,
                 line(ident),
             ))
         })
         .collect()
+}
+
+/// The reach of an item of an impl block declared with `vis`, a trait impl's items reaching as
+/// far as the trait.
+fn impl_reach(of_trait: bool, vis: &Visibility) -> Reach {
+    if of_trait {
+        Reach::Owner
+    } else {
+        Reach::of(vis)
+    }
+}
+
+/// Where `item` starts and ends in the parsed text, in bytes, its outer attributes and doc
+/// comments included.
+fn mod_span(item: &syn::ItemMod) -> (usize, usize) {
+    let outer = item
+        .attrs
+        .iter()
+        .filter(|attr| matches!(attr.style, syn::AttrStyle::Outer))
+        .map(|attr| attr.pound_token.span);
+    let visibility = match &item.vis {
+        Visibility::Public(token) => Some(token.span),
+        Visibility::Restricted(restricted) => Some(restricted.pub_token.span),
+        Visibility::Inherited => None,
+    };
+    let start = outer
+        .chain(visibility)
+        .chain(item.unsafety.as_ref().map(|token| token.span))
+        .chain([item.mod_token.span])
+        .map(|span| span.byte_range().start)
+        .min()
+        .unwrap_or_default();
+    let end = match &item.content {
+        Some((brace, _)) => brace.span.close(),
+        None => {
+            item.semi
+                .as_ref()
+                .expect("a `mod` without a body ends in `;`")
+                .span
+        }
+    };
+    (start, end.byte_range().end)
 }
 
 /// The name `item` declares, when it declares one.
@@ -1378,7 +1480,7 @@ mod tests {
     fn named(out: &FileItems) -> Vec<(Vec<String>, ItemKind, bool, Option<String>)> {
         out.items
             .iter()
-            .map(|d| (d.path.clone(), d.kind, d.public, d.signature.clone()))
+            .map(|d| (d.path.clone(), d.kind, d.is_public(), d.signature.clone()))
             .collect()
     }
 
@@ -1484,7 +1586,7 @@ mod tests {
                 (
                     member.name.as_str(),
                     member.kind,
-                    member.public,
+                    member.is_public(),
                     member.signature.as_deref(),
                 )
             })
