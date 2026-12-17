@@ -1353,6 +1353,16 @@ fn a_glob_of_a_reexported_dependency_module_keeps_its_items_alive() {
 }
 
 #[test]
+fn a_glob_reexport_of_a_dependency_keeps_its_items_alive_from_any_module() {
+    let rows = reported_after_reexporting_helper(
+        "pub mod paths {\n    pub enum GeneratedPath {\n        Direct,\n        Courier,\n        Restore,\n    }\n    impl GeneratedPath {\n        pub fn label(&self) {}\n    }\n    pub mod shapes {\n        pub mod deep {\n            pub struct Square;\n        }\n    }\n}\n",
+        "pub mod paths {\n    pub use helper::*;\n}\n",
+        "`paths::GeneratedPath::Courier`, `paths::GeneratedPath::label`, `paths::shapes::deep::Square` and `paths::GeneratedPath::Restore`\n",
+    );
+    assert_eq!(rows, ["paths::GeneratedPath::Restore"]);
+}
+
+#[test]
 fn a_bare_name_goes_to_a_workspace_item_before_a_dependency_item() {
     let repo = Repo::new();
     repo.vendor("able", "0.1.0", "pub struct Gadget;\n");
