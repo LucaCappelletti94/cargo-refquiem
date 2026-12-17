@@ -1288,6 +1288,70 @@ fn a_renamed_reexport_of_a_dependency_enum_keeps_its_variants_alive_from_any_mod
     assert_eq!(rows, ["SettlePath::Restore"]);
 }
 
+/// The paths `readme` names that a crate dropping `base` for `head`, which re-exports the
+/// items of a `helper` dependency, reports.
+fn reported_after_reexporting_helper(base: &str, head: &str, readme: &str) -> Vec<String> {
+    let repo = Repo::new();
+    repo.vendor(
+        "helper",
+        "1.0.0",
+        "pub enum GeneratedPath {\n    Direct,\n    Courier,\n}\nimpl GeneratedPath {\n    pub fn label(&self) {}\n}\npub mod shapes {\n    pub struct Circle;\n    impl Circle {\n        pub fn area() {}\n    }\n    pub mod deep {\n        pub struct Square;\n    }\n}\n",
+    );
+    repo.write(
+        "Cargo.toml",
+        &format!("{PACKAGE}\n[dependencies]\nhelper = \"1\"\n"),
+    );
+    repo.write("src/lib.rs", base);
+    repo.lock();
+    repo.commit("own items");
+    repo.write("src/lib.rs", head);
+    repo.write("README.md", readme);
+    repo.commit("re-export the helper's");
+    found_by_path(&repo).into_iter().map(|m| m.5).collect()
+}
+
+const OWN_SETTLE_PATH: &str = "pub enum SettlePath {\n    Direct,\n    Courier,\n    Restore,\n}\nimpl SettlePath {\n    pub fn label(&self) {}\n}\n";
+
+#[test]
+fn a_glob_over_a_module_renaming_a_dependency_item_keeps_its_members_alive() {
+    let rows = reported_after_reexporting_helper(
+        OWN_SETTLE_PATH,
+        "//! [`SettlePath::Courier`](crate::SettlePath::Courier)\nmod paths {\n    pub use helper::GeneratedPath as SettlePath;\n}\npub use paths::*;\n",
+        "`fixture::SettlePath::label` and `fixture::SettlePath::Restore`\n",
+    );
+    assert_eq!(rows, ["fixture::SettlePath::Restore"]);
+}
+
+#[test]
+fn a_chained_rename_of_a_dependency_item_keeps_its_members_alive() {
+    let rows = reported_after_reexporting_helper(
+        OWN_SETTLE_PATH,
+        "mod inner {\n    pub use helper::GeneratedPath as Inner;\n}\npub use inner::Inner as SettlePath;\n",
+        "`fixture::SettlePath::Courier`, `SettlePath::label` and `SettlePath::Restore`\n",
+    );
+    assert_eq!(rows, ["SettlePath::Restore"]);
+}
+
+#[test]
+fn a_renamed_module_holding_a_dependency_reexport_keeps_its_members_alive() {
+    let rows = reported_after_reexporting_helper(
+        &format!("pub mod m {{\n{OWN_SETTLE_PATH}}}\n"),
+        "mod inner {\n    pub use helper::GeneratedPath as SettlePath;\n}\npub use inner as m;\n",
+        "`fixture::m::SettlePath::Courier`, `m::SettlePath::label` and `m::SettlePath::Restore`\n",
+    );
+    assert_eq!(rows, ["m::SettlePath::Restore"]);
+}
+
+#[test]
+fn a_glob_of_a_reexported_dependency_module_keeps_its_items_alive() {
+    let rows = reported_after_reexporting_helper(
+        "pub struct Circle;\nimpl Circle {\n    pub fn area() {}\n    pub fn radius() {}\n}\npub mod deep {\n    pub struct Square;\n}\n",
+        "mod a {\n    pub use helper::shapes as forms;\n}\npub use a::forms::*;\n",
+        "`fixture::Circle::area`, `fixture::deep::Square` and `fixture::Circle::radius`\n",
+    );
+    assert_eq!(rows, ["fixture::Circle::radius"]);
+}
+
 #[test]
 fn a_bare_name_goes_to_a_workspace_item_before_a_dependency_item() {
     let repo = Repo::new();
