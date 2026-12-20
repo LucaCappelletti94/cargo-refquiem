@@ -10,7 +10,7 @@ use gix::ObjectId;
 use hashbrown::{DefaultHashBuilder, DefaultHasher};
 
 use crate::cache::{Expanded, FileCache};
-use crate::definition::Definition as ItemDefinition;
+use crate::definition::{Definition as ItemDefinition, Reach};
 use crate::git::{ManifestDirs, Snapshot, Trees};
 use crate::intern::{Interner, PathId, Sym};
 use crate::manifest::{self, Manifests, Member, TargetKind, join};
@@ -26,8 +26,9 @@ pub(crate) struct Index {
     /// At head, the module each Rust file was reached as, first reach winning.
     pub(crate) file_modules: HashMap<String, FileModule>,
     /// How many leading segments of each declared path name the module whose descendants
-    /// alone reach it by name, zero for a path every module reaches, the widest declaration
-    /// of a path winning.
+    /// alone reach it by a bare name, zero for a path every module reaches, the widest
+    /// declaration of a path winning. A method, associated item or field is named bare only
+    /// inside the module holding it.
     pub(crate) scopes: HashMap<PathId, usize>,
     /// Identifiers that item-position macros may turn into items, per module.
     pub(crate) alive: HashMap<PathId, HashSet<Sym>>,
@@ -1210,8 +1211,13 @@ impl Indexer {
             if counts(decl.is_public()) || decl.kind == ItemKind::Module {
                 out.paths.push(id);
                 out.lines.push(decl.line);
+                let reach = if through_owner(decl.kind) {
+                    Reach::Up(0)
+                } else {
+                    decl.reach
+                };
                 out.scopes
-                    .push(decl.reach.scope(module.len() + decl.depth).unwrap_or(0));
+                    .push(reach.scope(module.len() + decl.depth).unwrap_or(0));
                 out.signatures
                     .extend(decl.signature.as_deref().map(|s| (id, Rc::from(s))));
                 out.definitions
@@ -1328,14 +1334,13 @@ impl Indexer {
                     let id = self.interner.path(&base, member.kind);
                     out.paths.push(id);
                     out.lines.push(member.line);
-                    // Its scope as a prefix of its path, widened where the block sits apart.
-                    let scope = member.reach.scope(within.len()).map_or(0, |scope| {
-                        within[..scope]
-                            .iter()
-                            .zip(&base)
-                            .take_while(|(one, other)| one == other)
-                            .count()
-                    });
+                    // A bare name reaches it only in its block's module, widened where the
+                    // block sits apart from its type.
+                    let scope = within
+                        .iter()
+                        .zip(&base)
+                        .take_while(|(one, other)| one == other)
+                        .count();
                     out.scopes.push(scope);
                     out.signatures
                         .extend(member.signature.as_deref().map(|s| (id, Rc::from(s))));
@@ -2414,6 +2419,15 @@ fn owned_dir(file: &str, mod_rs: bool, inline: &[String]) -> String {
 
 fn parent(file: &str) -> &str {
     file.rsplit_once('/').map_or("", |(dir, _)| dir)
+}
+
+/// Whether an item of `kind` is a member text reaches through its owner or a value of it, so
+/// that a bare name names it only inside the module holding it.
+fn through_owner(kind: ItemKind) -> bool {
+    matches!(
+        kind,
+        ItemKind::Field | ItemKind::Method | ItemKind::AssociatedConst | ItemKind::AssociatedType
+    )
 }
 
 /// Adds the paths, signatures, definitions and files of `contribution` to `index` and `stack`.

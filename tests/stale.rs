@@ -365,6 +365,78 @@ fn a_bare_name_outside_the_modules_a_removed_item_reaches_names_nothing() {
     );
 }
 
+/// Removed methods, trait items and fields, read by their bare names inside and outside the
+/// module holding them, next to a removed variant, which a glob import names bare anywhere.
+#[test]
+fn a_bare_name_outside_the_module_of_a_removed_member_names_nothing() {
+    let repo = Repo::new();
+    repo.write("src/lib.rs", "mod follower;\nmod view;\n");
+    repo.write(
+        "src/follower.rs",
+        "pub trait Level {\n    fn local(&self) -> bool;\n}\n\npub struct Follower {\n    pub depth: u8,\n}\n\nimpl Follower {\n    pub(crate) fn cascaded(&self) -> bool {\n        true\n    }\n}\n\npub enum Mode {\n    Strict,\n    Loose,\n}\n",
+    );
+    repo.write(
+        "src/view.rs",
+        "/// The check option level, `local` or `cascaded`, `depth` deep, else `Loose`.\n/// Unlike `Follower::cascaded`, `Level::local` and `Follower::depth`.\npub(crate) fn level() -> &'static str {\n    \"cascaded\"\n}\n",
+    );
+    repo.commit("members");
+    repo.write(
+        "src/follower.rs",
+        "//! Reads `cascaded`, `local` and `depth`.\npub trait Level {}\n\npub struct Follower;\n\npub enum Mode {\n    Strict,\n}\n",
+    );
+    repo.commit("drop them");
+
+    let rows: Vec<_> = mentions(&repo.run())
+        .into_iter()
+        .map(|m| (m.0, m.1, m.2, m.3))
+        .collect();
+    let row = |path: &str, text: &str, file: &str, line: usize| {
+        (path.to_owned(), text.to_owned(), file.to_owned(), line)
+    };
+    assert_eq!(
+        rows,
+        [
+            row(
+                "fixture::follower::Follower::cascaded",
+                "Follower::cascaded",
+                "src/view.rs",
+                2
+            ),
+            row(
+                "fixture::follower::Follower::cascaded",
+                "cascaded",
+                "src/follower.rs",
+                1
+            ),
+            row(
+                "fixture::follower::Follower::depth",
+                "Follower::depth",
+                "src/view.rs",
+                2
+            ),
+            row(
+                "fixture::follower::Follower::depth",
+                "depth",
+                "src/follower.rs",
+                1
+            ),
+            row(
+                "fixture::follower::Level::local",
+                "Level::local",
+                "src/view.rs",
+                2
+            ),
+            row(
+                "fixture::follower::Level::local",
+                "local",
+                "src/follower.rs",
+                1
+            ),
+            row("fixture::follower::Mode::Loose", "Loose", "src/view.rs", 1),
+        ]
+    );
+}
+
 #[test]
 fn public_aliases_keep_members_when_a_private_cfg_alias_shares_the_name() {
     let repo = Repo::new();
