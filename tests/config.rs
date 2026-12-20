@@ -366,9 +366,9 @@ fn sqlite_3_54_claims_pragma_names_of_release_builds() {
 #[test]
 fn postgres_18_claims_catalog_table_and_view_names() {
     let repo = removed_names(
-        "pub struct Principal { pub pg_roles: Vec<String> }\npub fn pg_class() {}\npub fn pg_auth_members() {}\npub fn pg_stat_activity() {}\n",
+        "pub mod principal {\n    pub fn pg_roles() {}\n}\npub fn pg_class() {}\npub fn pg_auth_members() {}\npub fn pg_stat_activity() {}\n",
         "pg_class",
-        "`pg_class` and `pg_auth_members`\nRead pg_stat_activity first.\n`Principal::pg_roles`\n",
+        "`pg_class` and `pg_auth_members`\nRead pg_stat_activity first.\n`principal::pg_roles`\n",
     );
     repo.write(
         "tests/roles.rs",
@@ -384,7 +384,7 @@ fn postgres_18_claims_catalog_table_and_view_names() {
             ("tests/roles.rs", 1, "pg_roles"),
         ],
         &[
-            ("README.md", 3, "Principal::pg_roles"),
+            ("README.md", 3, "principal::pg_roles"),
             ("src/lib.rs", 2, "pg_class"),
         ],
     );

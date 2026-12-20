@@ -41,7 +41,7 @@ Running text whose clause states the removal, rename or replacement is no findin
 
 A deleted diesel SQL function binding, a `fn` without `#[sql_name]` in an `extern "SQL"` block under `#[declare_sql_function]`, is reported with the kind `SQL function binding`. A bare name in a string literal never counts as a mention of it, since SQL text there calls the SQL function, which outlives its binding. Comments, doc comments, Markdown and a qualified path in a string still name the binding.
 
-In Rust, a bare name counts only inside the modules the removed item's visibility reached, while a qualified path counts anywhere. Markdown belongs to no module, so visibility never rules out a bare name there.
+In Rust, a bare name counts only inside the modules the removed item's visibility reached, while a qualified path counts anywhere. A bare name of a method, associated const, associated type or field counts only inside the module holding its `impl` block, trait or type, whatever its visibility. Markdown belongs to no module, so neither rule excludes a bare name there.
 
 A suggestion names where the item most likely went. Verify it before applying.
 
