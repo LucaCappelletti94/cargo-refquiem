@@ -245,6 +245,40 @@ fn a_bare_name_running_text_claims_reports_only_as_code() {
 }
 
 #[test]
+fn a_type_respelled_to_the_same_item_reports_only_once_it_names_another() {
+    let repo = Repo::new();
+    repo.write(
+        "src/lib.rs",
+        "extern crate alloc;\n/// Bytes of the frame.\npub fn frame() -> alloc::vec::Vec<u8> {\n    alloc::vec::Vec::new()\n}\n",
+    );
+    repo.write("README.md", "Call `frame` for the bytes.\n");
+    let base = repo.commit("alloc");
+    repo.write(
+        "src/lib.rs",
+        "/// Bytes of the frame.\npub fn frame() -> Vec<u8> {\n    Vec::new()\n}\n",
+    );
+    repo.commit("prelude");
+
+    let report = scan(&repo, &base);
+    assert!(changed(&report).is_empty(), "{}", report.json());
+
+    repo.write(
+        "src/lib.rs",
+        "use smallvec::SmallVec as Vec;\n/// Bytes of the frame.\npub fn frame() -> Vec<u8> {\n    Vec::new()\n}\n",
+    );
+    repo.commit("smallvec");
+    assert_eq!(
+        changed(&scan(&repo, &base)),
+        [(
+            "fixture::frame".to_owned(),
+            ChangedPart::Shape,
+            "README.md".to_owned(),
+            1
+        )]
+    );
+}
+
+#[test]
 fn a_rust_comment_resolves_a_bare_name_through_its_module_first() {
     let repo = Repo::new();
     repo.write("src/lib.rs", "pub mod a;\npub mod b;\npub mod c;\n");

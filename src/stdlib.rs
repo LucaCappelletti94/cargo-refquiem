@@ -58,6 +58,53 @@ pub(crate) fn layers() -> [Layer; 4] {
     ]
 }
 
+/// The standard library paths re-exporting an item defined at another path, which
+/// `cargo xtask vocab` builds.
+pub(crate) struct Reexports {
+    /// Each path mapped to twice the offset of a line of `lines`, plus one when the line is the
+    /// path the item is defined at rather than the module defining it under the path's last
+    /// segment.
+    paths: fst::Map<&'static [u8]>,
+    lines: &'static str,
+}
+
+impl Reexports {
+    pub(crate) fn new() -> Self {
+        Self {
+            paths: fst::Map::new(&include_bytes!("../data/std/reexports.fst")[..])
+                .expect("data/std holds an fst map written by xtask"),
+            lines: include_str!("../data/std/reexports.txt"),
+        }
+    }
+
+    /// The path the item `segments` names is defined at, the definition of its longest
+    /// prefix that is a re-export followed by the rest, `None` when no prefix is one.
+    pub(crate) fn definition<S: AsRef<str>>(&self, segments: &[S]) -> Option<Vec<String>> {
+        let joined = segments
+            .iter()
+            .map(AsRef::as_ref)
+            .collect::<Vec<_>>()
+            .join("::");
+        let mut end = joined.len();
+        for count in (1..=segments.len()).rev() {
+            if let Some(value) = self.paths.get(&joined[..end]) {
+                let offset = usize::try_from(value / 2).ok()?;
+                let line = self.lines.get(offset..)?.split('\n').next()?;
+                let mut path: Vec<String> = line.split("::").map(str::to_owned).collect();
+                let kept = if value % 2 == 1 { count } else { count - 1 };
+                path.extend(
+                    segments[kept..]
+                        .iter()
+                        .map(|segment| segment.as_ref().to_owned()),
+                );
+                return Some(path);
+            }
+            end = end.saturating_sub(segments[count - 1].as_ref().len() + 2);
+        }
+        None
+    }
+}
+
 /// Words a bare name may simply be, English words in running text and SQL key words, WASI
 /// functions and WebAssembly instructions in running text and code spans.
 pub(crate) struct Vocabulary {

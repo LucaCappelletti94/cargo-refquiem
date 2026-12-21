@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use syn::punctuated::Punctuated;
 use syn::{Attribute, Fields, Token, TraitItem, Visibility};
 
+use crate::resolve::Named;
+
 /// What a declaration says, as digests of its tokens. Whitespace, comments, visibility and
 /// attributes other than `serde` and `repr` leave every digest as it is.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,6 +134,9 @@ type Range = (usize, usize);
 /// Digests declarations of the text the spans count from.
 pub(crate) struct Definer<'s> {
     pub(crate) source: &'s str,
+    /// The paths of the text naming an item spelled another way, which a digest reads as
+    /// that item, in source order.
+    pub(crate) named: &'s [Named],
 }
 
 impl Definer<'_> {
@@ -437,7 +442,8 @@ impl Definer<'_> {
     }
 
     /// Writes each token of `range` that starts outside `holes` into `hash`, comments,
-    /// whitespace and a comma before a closing delimiter left out.
+    /// whitespace and a comma before a closing delimiter left out, and each path of `named`
+    /// as the path of the item it names.
     fn feed(&self, hash: &mut Fnv, (start, stop): Range, holes: &[Range]) {
         use ra_ap_rustc_lexer::TokenKind;
 
@@ -449,8 +455,16 @@ impl Definer<'_> {
         let mut hole = 0;
         let mut at = start;
         let mut comma = false;
+        let first = self.named.partition_point(|named| named.start < start);
+        let mut named = self.named[first..].iter().peekable();
+        let mut renamed_until = start;
         for token in ra_ap_rustc_lexer::tokenize(text, ra_ap_rustc_lexer::FrontmatterAllowed::No) {
             let len = usize::try_from(token.len).expect("token lengths fit in usize");
+            while named.next_if(|named| named.start < at).is_some() {}
+            if at < renamed_until {
+                at += len;
+                continue;
+            }
             while holes.get(hole).is_some_and(|&(_, end)| end <= at) {
                 hole += 1;
             }
@@ -476,7 +490,16 @@ impl Definer<'_> {
                     hash.write(b",\xff");
                 }
                 comma = token.kind == TokenKind::Comma;
-                if !comma {
+                if let Some(path) = named.next_if(|named| named.start == at) {
+                    for (index, segment) in path.item.split("::").enumerate() {
+                        if index > 0 {
+                            hash.write(b":\xff:\xff");
+                        }
+                        hash.write(segment.as_bytes());
+                        hash.write(&[0xff]);
+                    }
+                    renamed_until = path.end;
+                } else if !comma {
                     hash.write(&self.source.as_bytes()[at..at + len]);
                     hash.write(&[0xff]);
                 }
@@ -789,6 +812,85 @@ mod tests {
         assert_ne!(
             before.shape,
             definition("pub struct S(u8, u32);", &["S"]).shape
+        );
+    }
+
+    #[test]
+    fn spellings_of_one_standard_library_item_leave_the_definition_alone() {
+        let frame = |source: &str| definition(source, &["frame"]);
+        let alloc = frame(
+            "extern crate alloc;\npub fn frame() -> alloc::vec::Vec<u8> { alloc::vec::Vec::new() }",
+        );
+        for respelled in [
+            "pub fn frame() -> Vec<u8> { Vec::new() }",
+            "pub fn frame() -> std::vec::Vec<u8> { ::std::vec::Vec::new() }",
+            "use std::vec::Vec;\npub fn frame() -> Vec<u8> { Vec::new() }",
+            "use std::vec;\npub fn frame() -> vec::Vec<u8> { vec::Vec::new() }",
+            "use ::std::vec::Vec;\npub fn frame() -> Vec<u8> { Vec::new() }",
+            "use std::vec::{self};\npub fn frame() -> vec::Vec<u8> { vec::Vec::new() }",
+            "use std::vec::{self as list};\npub fn frame() -> list::Vec<u8> { list::Vec::new() }",
+            "#[cfg(feature = \"std\")]\nuse std::vec::Vec;\n#[cfg(not(feature = \"std\"))]\nuse alloc::vec::Vec;\npub fn frame() -> Vec<u8> { Vec::new() }",
+        ] {
+            assert_eq!(frame(respelled), alloc, "{respelled}");
+        }
+        assert_eq!(
+            frame("pub fn frame() -> Option<std::collections::HashMap<u8, u8>> { None }"),
+            frame(
+                "use std::collections::HashMap;\npub fn frame() -> core::option::Option<HashMap<u8, u8>> { core::option::Option::None }"
+            ),
+        );
+    }
+
+    #[test]
+    fn spellings_of_one_item_of_the_file_leave_the_definition_alone() {
+        let frame = |source: &str| definition(source, &["inner", "frame"]);
+        assert_eq!(
+            frame(
+                "pub struct F;\npub mod inner {\n    pub fn frame() -> super::F { super::F }\n}\n"
+            ),
+            frame(
+                "pub struct F;\npub mod inner {\n    use super::F as G;\n    use self::super::F;\n    pub fn frame() -> F { G }\n}\n"
+            ),
+        );
+    }
+
+    #[test]
+    fn a_name_standing_for_another_item_changes_the_definition() {
+        for (alloc, other) in [
+            (
+                "use smallvec::SmallVec as Vec;\npub fn frame() -> alloc::vec::Vec<u8> {}",
+                "use smallvec::SmallVec as Vec;\npub fn frame() -> Vec<u8> {}",
+            ),
+            (
+                "pub struct Vec<T>(T);\npub fn frame() -> alloc::vec::Vec<u8> {}",
+                "pub struct Vec<T>(T);\npub fn frame() -> Vec<u8> {}",
+            ),
+            (
+                "use bytes::*;\npub fn frame() -> alloc::vec::Vec<u8> {}",
+                "use bytes::*;\npub fn frame() -> Vec<u8> {}",
+            ),
+            (
+                "pub fn frame<Vec>() -> alloc::vec::Vec<u8> {}",
+                "pub fn frame<Vec>() -> Vec<u8> {}",
+            ),
+            (
+                "#[cfg(unix)]\nuse std::vec::Vec;\n#[cfg(windows)]\nuse smallvec::SmallVec as Vec;\npub fn frame() -> alloc::vec::Vec<u8> {}",
+                "#[cfg(unix)]\nuse std::vec::Vec;\n#[cfg(windows)]\nuse smallvec::SmallVec as Vec;\npub fn frame() -> Vec<u8> {}",
+            ),
+        ] {
+            assert_ne!(
+                definition(alloc, &["frame"]).shape,
+                definition(other, &["frame"]).shape,
+                "{other}"
+            );
+        }
+        assert_ne!(
+            definition("pub fn frame() -> Vec<u8> {}", &["frame"]).shape,
+            definition(
+                "use smallvec::SmallVec as Vec;\npub fn frame() -> Vec<u8> {}",
+                &["frame"]
+            )
+            .shape,
         );
     }
 
