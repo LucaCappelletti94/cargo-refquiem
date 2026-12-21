@@ -1009,7 +1009,42 @@ fn a_path_counts_as_a_member_only_qualified_by_its_owner_self_or_a_generic_param
 }
 
 #[test]
-fn a_changed_trait_item_beside_an_added_one_reports_every_mention() {
+fn a_changed_trait_item_reports_only_mentions_naming_it() {
+    let (repo, base) = backends();
+    repo.write(
+        "src/lib.rs",
+        &backend("    /// Runs `query`.\n    fn run(&self, query: &str) -> u64;\n"),
+    );
+    repo.commit("count rows in u64");
+
+    assert_eq!(
+        lines(&scan(&repo, &base)),
+        [(
+            "fixture::Backend::run".to_owned(),
+            "docs/guide.md".to_owned(),
+            7
+        )]
+    );
+}
+
+#[test]
+fn a_bound_gained_by_an_associated_type_reports_no_mention_of_its_trait() {
+    let (repo, _) = backends();
+    let items = |bound: &str| {
+        backend(&format!(
+            "    /// What `run` counts in.\n    type Count: {bound};\n\n    /// Runs `query`.\n    fn run(&self, query: &str) -> Self::Count;\n"
+        ))
+    };
+    repo.write("src/lib.rs", &items("Copy"));
+    let base = repo.commit("count in any type");
+    repo.write("src/lib.rs", &items("Copy + Ord"));
+    repo.commit("order counts");
+
+    assert_eq!(lines(&scan(&repo, &base)), Vec::new());
+}
+
+#[test]
+fn a_changed_trait_item_beside_an_added_one_reports_only_sections_naming_two_items() {
     let (repo, base) = backends();
     repo.write(
         "src/lib.rs",
@@ -1021,15 +1056,31 @@ fn a_changed_trait_item_beside_an_added_one_reports_every_mention() {
 
     assert_eq!(
         lines(&scan(&repo, &base)),
+        [(
+            "fixture::Backend::run".to_owned(),
+            "docs/guide.md".to_owned(),
+            7
+        )]
+    );
+}
+
+#[test]
+fn a_trait_item_removed_beside_an_added_one_reports_every_mention() {
+    let (repo, base) = backends();
+    repo.write(
+        "src/lib.rs",
+        &backend("    /// Rows `query` reads.\n    fn rows(&self, query: &str) -> u32;\n"),
+    );
+    repo.commit("rename run");
+
+    let mut reported = lines(&scan(&repo, &base));
+    reported.retain(|(path, _, _)| path == "fixture::Backend");
+    assert_eq!(
+        reported,
         [
             ("fixture::Backend".to_owned(), "docs/guide.md".to_owned(), 3),
             ("fixture::Backend".to_owned(), "docs/guide.md".to_owned(), 7),
             ("fixture::Backend".to_owned(), "src/store.rs".to_owned(), 1),
-            (
-                "fixture::Backend::run".to_owned(),
-                "docs/guide.md".to_owned(),
-                7
-            ),
         ]
     );
 }
