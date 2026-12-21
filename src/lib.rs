@@ -21,6 +21,7 @@ mod manifest;
 mod output;
 mod parse;
 mod removal;
+mod resolve;
 mod scan;
 mod serde_names;
 mod stdlib;

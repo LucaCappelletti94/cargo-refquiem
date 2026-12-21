@@ -7,6 +7,7 @@ use syn::visit::Visit;
 use syn::{Attribute, Fields, ImplItem, Item, TraitItem, Type, UseTree, Visibility};
 
 use crate::definition::{Definer, Definition, Reach};
+use crate::resolve::{self, Named};
 use crate::{HashSet, ItemKind, serde_names::Container};
 
 /// The segment before a serialized spelling in a path, which no identifier can spell.
@@ -247,6 +248,7 @@ pub(crate) fn parse(source: &str) -> Result<FileItems, String> {
                 out: FileItems::default(),
                 module: Vec::new(),
                 source: source.get(skipped..).unwrap_or_default(),
+                named: resolve::named(&file.items),
             };
             collector.items(&file.items);
             for item in &mut collector.out.mod_items {
@@ -265,10 +267,12 @@ pub(crate) fn parse(source: &str) -> Result<FileItems, String> {
 pub(crate) fn parse_expansion(source: &str) -> Result<FileItems, String> {
     let parsed = (|input: ParseStream<'_>| -> syn::Result<FileItems> {
         let _ = Attribute::parse_inner(input)?;
+        // The module an expansion lands in is unknown here, so its paths stay as spelled.
         let mut collector = Collector {
             out: FileItems::default(),
             module: Vec::new(),
             source,
+            named: Vec::new(),
         };
         while !input.is_empty() {
             let item: Item = input.parse()?;
@@ -301,6 +305,8 @@ struct Collector<'s> {
     module: Vec<String>,
     /// The text the spans count from.
     source: &'s str,
+    /// The paths of the text naming an item spelled another way.
+    named: Vec<Named>,
 }
 
 impl Collector<'_> {
@@ -519,6 +525,7 @@ impl Collector<'_> {
     fn definer(&self) -> Definer<'_> {
         Definer {
             source: self.source,
+            named: &self.named,
         }
     }
 

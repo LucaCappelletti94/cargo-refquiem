@@ -1,6 +1,6 @@
 //! Repository maintenance tasks, run with `cargo xtask <task>`.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -111,7 +111,8 @@ fn vocab() -> Result<(), Error> {
 }
 
 /// Writes `<layer>.fst`, every suffix of two or more segments of every public path reachable
-/// from the layer's crate root, and `<layer>-names.fst`, every segment of those paths.
+/// from the layer's crate root, `<layer>-names.fst`, every segment of those paths, and the
+/// re-exports of every layer.
 fn standard_library(out: &Path) -> Result<(), Error> {
     let json = sysroot()?.join("share/doc/rust/json");
     let mut crates = Vec::new();
@@ -120,6 +121,7 @@ fn standard_library(out: &Path) -> Result<(), Error> {
     }
     let library = Library::new(&crates);
     create_dir(out)?;
+    let mut definitions = BTreeMap::new();
     for (layer, name) in LAYERS.iter().enumerate() {
         let mut paths = Paths::default();
         let root = library.crates[layer].root;
@@ -141,8 +143,76 @@ fn standard_library(out: &Path) -> Result<(), Error> {
             "{name}: {} paths, {suffix_count} suffixes, {name_count} names",
             paths.found.len()
         );
+        definitions.append(&mut paths.definitions);
     }
+    let count = write_reexports(out, &definitions)?;
+    println!("re-exports: {count} paths");
     Ok(())
+}
+
+/// Writes `reexports.txt` and `reexports.fst`, which maps each path re-exporting a single item
+/// defined at another path to twice the offset of the line [`reexport_line`] gives, plus one
+/// when that line is the whole definition. `definitions` holds the definition paths of the
+/// items each path names. A path whose definition follows from the nearest re-export among
+/// its prefixes is left out, as `std::vec::Vec` is the `Vec` of `std::vec`, which re-exports
+/// `alloc::vec`.
+fn write_reexports(
+    out: &Path,
+    definitions: &BTreeMap<String, BTreeSet<String>>,
+) -> Result<usize, Error> {
+    let all: BTreeMap<&str, &str> = definitions
+        .iter()
+        .filter_map(|(path, found)| {
+            let mut found = found.iter();
+            let definition = found.next()?;
+            (found.next().is_none() && definition != path)
+                .then_some((path.as_str(), definition.as_str()))
+        })
+        .collect();
+    let implied = |path: &str, definition: &str| {
+        path.rmatch_indices("::").find_map(|(end, _)| {
+            let prefix = all.get(&path[..end])?;
+            Some(definition.strip_prefix(prefix) == Some(&path[end..]))
+        }) == Some(true)
+    };
+    let reexports: Vec<(&str, &str)> = all
+        .iter()
+        .map(|(&path, &definition)| (path, definition))
+        .filter(|&(path, definition)| !implied(path, definition))
+        .collect();
+    let lines: BTreeSet<&str> = reexports
+        .iter()
+        .map(|&(path, definition)| reexport_line(path, definition).0)
+        .collect();
+    let mut text = String::new();
+    let mut offsets = HashMap::new();
+    for line in lines {
+        let offset = u64::try_from(text.len()).expect("the text fits in u64");
+        offsets.insert(line, offset);
+        text.push_str(line);
+        text.push('\n');
+    }
+    let map = fst::Map::from_iter(reexports.iter().map(|&(path, definition)| {
+        let (line, whole) = reexport_line(path, definition);
+        (path, offsets[line] * 2 + u64::from(whole))
+    }))?;
+    for (file, bytes) in [
+        ("reexports.fst", map.as_fst().as_bytes()),
+        ("reexports.txt", text.as_bytes()),
+    ] {
+        let path = out.join(file);
+        std::fs::write(&path, bytes).map_err(|source| Error::Write { path, source })?;
+    }
+    Ok(map.len())
+}
+
+/// The line of `reexports.txt` telling the definition of the item `path` re-exports, and
+/// whether it is that whole definition rather than the module holding it.
+fn reexport_line<'d>(path: &str, definition: &'d str) -> (&'d str, bool) {
+    match definition.rsplit_once("::") {
+        Some((module, name)) if path.rsplit("::").next() == Some(name) => (module, false),
+        _ => (definition, true),
+    }
 }
 
 /// Writes `words.fst`, the lower-cased ESDB size 70 word list in every English dialect, and
@@ -1483,11 +1553,29 @@ fn load(path: &Path) -> Result<Crate, Error> {
     Ok(krate)
 }
 
-/// The paths found so far and the modules already walked under a prefix.
+/// The paths found so far, the paths each item outside the macro namespace is defined at by
+/// the path naming it, and the modules already walked under a prefix.
 #[derive(Default)]
 struct Paths {
     found: BTreeSet<Vec<String>>,
+    definitions: BTreeMap<String, BTreeSet<String>>,
     walked: HashSet<(usize, Id, Vec<String>)>,
+}
+
+impl Paths {
+    /// Records `path` as naming `item` of the crate `krate`.
+    fn name(&mut self, library: &Library<'_>, krate: usize, item: &Item, path: Vec<String>) {
+        if !matches!(item.inner, ItemEnum::Macro(_) | ItemEnum::ProcMacro(_))
+            && let Some(summary) = library.crates[krate].paths.get(&item.id)
+            && summary.crate_id == 0
+        {
+            self.definitions
+                .entry(path.join("::"))
+                .or_default()
+                .insert(summary.path.join("::"));
+        }
+        self.found.insert(path);
+    }
 }
 
 /// The standard library crates with cross-crate lookups.
@@ -1609,13 +1697,12 @@ impl<'a> Library<'a> {
                 self.module(target_crate, target, prefix, paths);
             } else if let ItemEnum::Enum(enumeration) = &target_item.inner {
                 for variant in &enumeration.variants {
-                    if let Some(name) = self
-                        .item(target_crate, *variant)
-                        .and_then(|v| v.name.as_ref())
+                    if let Some(variant) = self.item(target_crate, *variant)
+                        && let Some(name) = &variant.name
                     {
                         let mut path = prefix.clone();
                         path.push(name.clone());
-                        paths.found.insert(path);
+                        paths.name(self, target_crate, variant, path);
                     }
                 }
             }
@@ -1629,7 +1716,7 @@ impl<'a> Library<'a> {
             return;
         };
         prefix.push(name.to_owned());
-        paths.found.insert(prefix.clone());
+        paths.name(self, krate, item, prefix.clone());
         if matches!(item.inner, ItemEnum::Module(_)) {
             self.module(krate, item.id, prefix, paths);
         } else {
