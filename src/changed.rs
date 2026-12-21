@@ -33,8 +33,9 @@ struct Carrier {
 struct Framed {
     /// The module declaring it, whose descendants a member's [`Reach`] counts from.
     declaring: Box<[Sym]>,
-    /// Whether its members have an order code observes, which only an enum or struct has.
-    ordered: bool,
+    /// Whether it is a trait, whose items have no order code observes and are reported where
+    /// text names them when the range changes them.
+    is_trait: bool,
     /// Whether a member added before an existing one moves it for code to observe, as
     /// [`Definition::fixed_order`] says.
     fixed: bool,
@@ -52,7 +53,8 @@ struct Slot {
 
 /// What text in a module sees of a changed item's change.
 pub(crate) enum Seen<'c> {
-    /// Nothing, as every member the range added, changed, moved or removed is out of reach.
+    /// Nothing, as every member the range added, changed, moved or removed is out of reach,
+    /// or is a trait item the range changed, which text sees only where it names that item.
     Nothing,
     /// A change text describes only beside the names of members it reaches at either end of
     /// the range, those [`Members`] yields. Members added beside the ones it reaches make one,
@@ -224,9 +226,10 @@ impl Changed {
 
     /// What text in `module`, `None` outside every module, sees of the change to `item`.
     ///
-    /// Added members count only where text names two of its members. Text outside every
-    /// module, such as Markdown, may describe members no `pub` reaches, so a change to them
-    /// counts only where it names one.
+    /// Added members count only where text names two of its members, and a changed trait item
+    /// never counts, being reported where text names it. Text outside every module, such as
+    /// Markdown, may describe members no `pub` reaches, so a change to them counts only where
+    /// it names one.
     pub(crate) fn seen<'c>(&'c self, item: PathId, module: Option<&'c [Sym]>) -> Seen<'c> {
         let Some(framed) = self.framed.get(&item) else {
             return Seen::Changed;
@@ -240,12 +243,12 @@ impl Changed {
             }
             match (slot.then, slot.now) {
                 (None, Some(_)) => beside = true,
+                (Some(_), Some(_)) if framed.is_trait => {}
                 (Some(then), Some(now))
                     if then.shape == now.shape
-                        && (!framed.ordered
-                            || then.place != 0
-                                && now.place > last
-                                && (!framed.fixed || then.place == now.place)) =>
+                        && then.place != 0
+                        && now.place > last
+                        && (!framed.fixed || then.place == now.place) =>
                 {
                     last = now.place;
                 }
@@ -305,7 +308,7 @@ fn framed(
             let segments = interner.segments(id);
             let framed = Framed {
                 declaring: Box::from(&segments[..segments.len() - 1]),
-                ordered: interner.kind(id) != ItemKind::Trait,
+                is_trait: interner.kind(id) == ItemKind::Trait,
                 fixed: before[&id].fixed_order || after[&id].fixed_order,
                 members: Vec::new(),
             };
