@@ -826,6 +826,9 @@ mod tests {
             "pub fn frame() -> std::vec::Vec<u8> { ::std::vec::Vec::new() }",
             "use std::vec::Vec;\npub fn frame() -> Vec<u8> { Vec::new() }",
             "use std::vec;\npub fn frame() -> vec::Vec<u8> { vec::Vec::new() }",
+            "use ::std::vec::Vec;\npub fn frame() -> Vec<u8> { Vec::new() }",
+            "use std::vec::{self};\npub fn frame() -> vec::Vec<u8> { vec::Vec::new() }",
+            "use std::vec::{self as list};\npub fn frame() -> list::Vec<u8> { list::Vec::new() }",
             "#[cfg(feature = \"std\")]\nuse std::vec::Vec;\n#[cfg(not(feature = \"std\"))]\nuse alloc::vec::Vec;\npub fn frame() -> Vec<u8> { Vec::new() }",
         ] {
             assert_eq!(frame(respelled), alloc, "{respelled}");

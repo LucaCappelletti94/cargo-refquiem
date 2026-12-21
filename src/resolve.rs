@@ -86,24 +86,24 @@ impl Scope {
                 self.uses(&path.tree, prefix, rooted);
                 prefix.pop();
             }
-            UseTree::Name(name) if name.ident == "self" => {
-                if let Some(last) = prefix.last() {
-                    self.bind(last.clone(), binding(prefix.clone()));
-                }
-            }
             UseTree::Name(name) => {
                 let mut source = prefix.clone();
-                source.push(name.ident.to_string());
-                self.bind(name.ident.to_string(), binding(source));
+                let name = if name.ident == "self" {
+                    prefix.last().map_or("self", String::as_str).to_owned()
+                } else {
+                    let name = name.ident.to_string();
+                    source.push(name.clone());
+                    name
+                };
+                self.bind(name, binding(source));
             }
-            UseTree::Rename(rename) if rename.rename != "_" => {
+            UseTree::Rename(rename) => {
                 let mut source = prefix.clone();
                 if rename.ident != "self" {
                     source.push(rename.ident.to_string());
                 }
                 self.bind(rename.rename.to_string(), binding(source));
             }
-            UseTree::Rename(_) => {}
             UseTree::Glob(_) => self.glob = true,
             UseTree::Group(group) => {
                 for tree in &group.items {
@@ -143,9 +143,6 @@ fn scope<'i>(
             }
             Item::ExternCrate(item) => {
                 let name = item.rename.as_ref().map_or(&item.ident, |(_, name)| name);
-                if name == "_" {
-                    continue;
-                }
                 let source = if item.ident == "self" {
                     "crate".to_owned()
                 } else {
@@ -346,9 +343,7 @@ impl Walker<'_> {
             .iter()
             .position(|segment| !segment.arguments.is_none())
             .map_or(path.segments.len(), |at| at + 1);
-        let Some(first) = path.segments.first() else {
-            return;
-        };
+        let first = &path.segments[0];
         let last = &path.segments[count - 1];
         let segments: Vec<String> = path
             .segments
