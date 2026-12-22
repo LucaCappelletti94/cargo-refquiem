@@ -58,6 +58,16 @@ pub(crate) fn layers() -> [Layer; 4] {
     ]
 }
 
+pub(crate) const DERIVED_METHODS: [(&str, &[&str]); 7] = [
+    ("Clone", &["clone", "clone_from"]),
+    ("Debug", &["fmt"]),
+    ("Default", &["default"]),
+    ("Hash", &["hash", "hash_slice"]),
+    ("Ord", &["cmp", "max", "min", "clamp"]),
+    ("PartialEq", &["eq", "ne"]),
+    ("PartialOrd", &["partial_cmp", "lt", "le", "gt", "ge"]),
+];
+
 /// The standard library paths re-exporting an item defined at another path, which
 /// `cargo xtask vocab` builds.
 pub(crate) struct Reexports {

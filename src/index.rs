@@ -15,7 +15,7 @@ use crate::git::{ManifestDirs, Snapshot, Trees};
 use crate::intern::{Interner, PathId, Sym};
 use crate::manifest::{self, Manifests, Member, TargetKind, join};
 use crate::parse::{self, FileItems, IncludeBase};
-use crate::{Error, HashMap, HashSet, ItemKind, entry, expand};
+use crate::{Error, HashMap, HashSet, ItemKind, entry, expand, stdlib};
 
 /// The paths of one snapshot.
 #[derive(Default)]
@@ -37,12 +37,12 @@ pub(crate) struct Index {
     /// The names no path reaches: parameters, generic parameters and items declared inside a
     /// function body.
     pub(crate) locals: HashSet<Sym>,
-    /// The names the `quote!` invocations in function bodies of each crate declare, which name
-    /// items a procedural macro of that crate generates.
-    pub(crate) quoted: HashMap<Sym, HashSet<Sym>>,
-    /// The crates defining the workspace procedural macros each struct, enum or union applies
-    /// through a derive or an attribute.
-    pub(crate) applied: HashMap<PathId, Vec<Sym>>,
+    /// The names the `quote!` invocations in function bodies declare, which name items a
+    /// procedural macro generates.
+    pub(crate) quoted: HashSet<Sym>,
+    /// What the workspace procedural macros and standard derives each struct, enum or union
+    /// applies may generate.
+    pub(crate) applied: HashMap<PathId, Vec<Rc<Generated>>>,
     /// At head, the string literals of the impl blocks of each type with a hand-written
     /// `Serialize` or `Deserialize` impl, by the type's path.
     pub(crate) written_by_hand: HashMap<Box<[Sym]>, HashSet<Sym>>,
@@ -60,6 +60,21 @@ pub(crate) struct Index {
     pub(crate) unexpanded: HashSet<Sym>,
     /// Every re-export with the source it stands for.
     pub(crate) reexports: Reexports,
+}
+
+/// The members a derive or attribute macro may generate on the type applying it.
+pub(crate) struct Generated {
+    names: HashSet<Sym>,
+    /// Whether it generates methods alone, as a standard derive does.
+    methods_only: bool,
+}
+
+impl Generated {
+    /// Whether it may generate a member `name` standing for the removed ones of `kinds`.
+    pub(crate) fn replaces(&self, name: Sym, kinds: impl IntoIterator<Item = ItemKind>) -> bool {
+        self.names.contains(&name)
+            && (!self.methods_only || kinds.into_iter().all(|kind| kind == ItemKind::Method))
+    }
 }
 
 /// The module a Rust file is read as, with the `mod` items it holds.
@@ -387,14 +402,15 @@ fn macro_idents(interner: &mut Interner, reached: &Reached) -> HashMap<PathId, H
     alive
 }
 
-/// The names the `quote!` invocations of each crate of `reached` declare, and the crates
-/// defining the procedural macros each type applies.
-fn proc_macro_names(
-    interner: &Interner,
+/// The names the `quote!` invocations of `reached` declare, and what the workspace procedural
+/// macros and standard derives each type applies may generate. A procedural macro may generate
+/// any name its crate quotes.
+fn generated(
+    interner: &mut Interner,
     reached: &Reached,
-) -> (HashMap<Sym, HashSet<Sym>>, HashMap<PathId, Vec<Sym>>) {
+) -> (HashSet<Sym>, HashMap<PathId, Vec<Rc<Generated>>>) {
     let mut quoted: HashMap<Sym, HashSet<Sym>> = HashMap::new();
-    let mut defined: HashMap<Sym, Sym> = HashMap::new();
+    let mut defined: HashMap<Sym, Vec<Sym>> = HashMap::new();
     for entry in &reached.entries {
         let krate = interner.segments(entry.visit.module)[0];
         let contribution = &entry.contribution;
@@ -402,21 +418,50 @@ fn proc_macro_names(
             .entry(krate)
             .or_default()
             .extend(&contribution.quoted);
-        defined.extend(contribution.proc_macros.iter().map(|&name| (name, krate)));
+        for &name in &contribution.proc_macros {
+            defined.entry(name).or_default().push(krate);
+        }
+    }
+    let names = quoted.values().flatten().copied().collect();
+    let crates: HashMap<Sym, Rc<Generated>> = quoted
+        .into_iter()
+        .map(|(krate, names)| {
+            let generated = Generated {
+                names,
+                methods_only: false,
+            };
+            (krate, Rc::new(generated))
+        })
+        .collect();
+    let mut macros: HashMap<Sym, Vec<Rc<Generated>>> = defined
+        .into_iter()
+        .map(|(name, defining)| {
+            let generated = defining.iter().map(|krate| Rc::clone(&crates[krate]));
+            (name, generated.collect())
+        })
+        .collect();
+    for (name, methods) in stdlib::DERIVED_METHODS {
+        let generated = Generated {
+            names: methods.iter().map(|method| interner.sym(method)).collect(),
+            methods_only: true,
+        };
+        let name = interner.sym(name);
+        macros.entry(name).or_default().push(Rc::new(generated));
     }
     let applied = reached
         .contributions()
         .flat_map(|c| &c.applied)
-        .filter_map(|(id, macros)| {
-            let crates: Vec<Sym> = macros
+        .filter_map(|(id, applied)| {
+            let generated: Vec<_> = applied
                 .iter()
-                .filter_map(|m| defined.get(m))
-                .copied()
+                .filter_map(|name| macros.get(name))
+                .flatten()
+                .cloned()
                 .collect();
-            (!crates.is_empty()).then_some((*id, crates))
+            (!generated.is_empty()).then_some((*id, generated))
         })
         .collect();
-    (quoted, applied)
+    (names, applied)
 }
 
 /// The string literals of the impl blocks of every type `reached` implements `Serialize` or
@@ -636,7 +681,7 @@ impl Indexer {
                 .contributions()
                 .flat_map(|c| c.locals.iter().copied())
                 .collect();
-            (index.quoted, index.applied) = proc_macro_names(&self.interner, &reached);
+            (index.quoted, index.applied) = generated(&mut self.interner, &reached);
             index.written_by_hand = written_by_hand(&reached);
         }
         Ok(index)

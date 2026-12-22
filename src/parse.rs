@@ -44,7 +44,7 @@ pub(crate) struct FileItems {
     /// procedural macro generates.
     pub(crate) quoted: Vec<String>,
     /// The macros each struct, enum or union names in its derives and other attributes, which
-    /// a procedural macro of the workspace may expand into its members.
+    /// may expand into its members.
     pub(crate) applied: Vec<Applied>,
     /// The derive and attribute procedural macros the file defines, by name.
     pub(crate) proc_macros: Vec<String>,
@@ -411,19 +411,11 @@ impl Collector<'_> {
     }
 
     /// Records the last segment of each macro the derives and other outer attributes of the
-    /// type `ident` name, doc comments aside.
+    /// type `ident` name, those a `cfg_attr` holds included and doc comments aside.
     fn applied(&mut self, attrs: &[Attribute], ident: &syn::Ident, kind: ItemKind) {
         let mut macros = Vec::new();
         for attr in attrs {
-            let path = attr.path();
-            if path.is_ident("derive") {
-                let _ = attr.parse_nested_meta(|meta| {
-                    macros.extend(meta.path.segments.last().map(|last| last.ident.to_string()));
-                    Ok(())
-                });
-            } else if !path.is_ident("doc") {
-                macros.extend(path.segments.last().map(|last| last.ident.to_string()));
-            }
+            applied_macros(&attr.meta, &mut macros);
         }
         if !macros.is_empty() {
             self.out.applied.push(Applied {
@@ -1420,6 +1412,34 @@ fn quoted_declarations(tokens: TokenStream) -> Vec<String> {
         }
     }
     out
+}
+
+/// Adds the last segment of each macro the attribute `meta` applies to `macros`.
+fn applied_macros(meta: &syn::Meta, macros: &mut Vec<String>) {
+    let path = meta.path();
+    if path.is_ident("doc") {
+        return;
+    }
+    let conditional = path.is_ident("cfg_attr");
+    if !conditional && !path.is_ident("derive") {
+        macros.extend(path.segments.last().map(|last| last.ident.to_string()));
+        return;
+    }
+    let Ok(arguments) = meta.require_list().and_then(|list| {
+        list.parse_args_with(
+            syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+        )
+    }) else {
+        return;
+    };
+    for argument in arguments.iter().skip(usize::from(conditional)) {
+        if conditional {
+            applied_macros(argument, macros);
+        } else {
+            let last = argument.path().segments.last();
+            macros.extend(last.map(|last| last.ident.to_string()));
+        }
+    }
 }
 
 /// `#[path = "..."]` values, then those inside `#[cfg_attr(predicate, path = "...")]`.
