@@ -41,7 +41,7 @@ pub(crate) struct Index {
     /// procedural macro generates.
     pub(crate) quoted: HashSet<Sym>,
     /// What the workspace procedural macros and standard derives each struct, enum or union
-    /// applies may generate.
+    /// applies may generate, by its declared path and every path standing for it.
     pub(crate) applied: HashMap<PathId, Vec<Rc<Generated>>>,
     /// At head, the string literals of the impl blocks of each type with a hand-written
     /// `Serialize` or `Deserialize` impl, by the type's path.
@@ -682,6 +682,14 @@ impl Indexer {
                 .flat_map(|c| c.locals.iter().copied())
                 .collect();
             (index.quoted, index.applied) = generated(&mut self.interner, &reached);
+            let aliased: Vec<_> = index
+                .origins
+                .iter()
+                .filter_map(|(&alias, origin)| Some((alias, index.applied.get(origin)?.clone())))
+                .collect();
+            for (alias, generated) in aliased {
+                index.applied.entry(alias).or_insert(generated);
+            }
             index.written_by_hand = written_by_hand(&reached);
         }
         Ok(index)
