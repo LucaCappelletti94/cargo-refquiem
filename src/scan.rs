@@ -14,7 +14,7 @@ use crate::config::{self, Category, Config, Filter, load_custom};
 use crate::definition::Definition;
 use crate::deps::{self, Removal, Scratch};
 use crate::git::{self, Head, Snapshot, TreeSnapshot, Trees, WorkTreeSnapshot};
-use crate::index::{Index, Indexer};
+use crate::index::{Generated, Index, Indexer};
 use crate::intern::{Interner, PathId, Sym};
 use crate::parse::SERDE_MARKER;
 use crate::text::{self, Named, PageUrl, Spelled};
@@ -1356,12 +1356,16 @@ fn rooted(
         .collect()
 }
 
-/// Whether a macro of head may still generate `id`: an item-position macro of its module, or a
-/// workspace procedural macro its owning type applies.
+/// Whether a macro of head may still generate `id`, be it an item-position macro of its module
+/// or a workspace procedural macro or standard derive its owning type applies.
 fn kept_by_macro(interner: &Interner, head: &Index, id: PathId) -> bool {
     let segments = interner.segments(id);
     if let [owner @ .., name] = segments
-        && generated_member(interner, head, owner, *name)
+        && let Some(owner) = interner.find_path(owner)
+        && let Some(applied) = head.applied.get(&owner)
+        && applied
+            .iter()
+            .any(|generated| generated.replaces(*name, [interner.kind(id)]))
     {
         return true;
     }
@@ -1404,21 +1408,6 @@ fn written_by_hand(interner: &Interner, head: &Index, id: PathId) -> bool {
         });
         literals.is_some_and(|literals| literals.contains(spelling))
     })
-}
-
-/// Whether a `quote!` of the crate defining a workspace procedural macro the head type at
-/// `owner` applies declares `name`, which that macro may then generate as one of its members.
-fn generated_member(interner: &Interner, head: &Index, owner: &[Sym], name: Sym) -> bool {
-    interner
-        .find_path(owner)
-        .and_then(|owner| head.applied.get(&owner))
-        .is_some_and(|crates| {
-            crates.iter().any(|krate| {
-                head.quoted
-                    .get(krate)
-                    .is_some_and(|names| names.contains(&name))
-            })
-        })
 }
 
 /// Where a path was removed, ordered from the latest change to the earliest.
@@ -1850,12 +1839,10 @@ struct Matcher<'a> {
     /// The names of head no path reaches.
     locals: &'a HashSet<Sym>,
     /// The names a `quote!` of head declares.
-    quoted: HashSet<Sym>,
-    /// The crates defining the workspace procedural macros each head type applies, by every
-    /// suffix of the type's path, as a mention may spell the type from any module.
-    applied: HashMap<Box<[Sym]>, Vec<Sym>>,
-    /// The names the `quote!` invocations of each head crate declare.
-    quoted_by_crate: &'a HashMap<Sym, HashSet<Sym>>,
+    quoted: &'a HashSet<Sym>,
+    /// What the macros each head type applies may generate, by every suffix of the type's
+    /// path, as a mention may spell the type from any module.
+    applied: HashMap<Box<[Sym]>, Vec<Rc<Generated>>>,
     /// Removed items other than serialized spellings, by last segment, ranked.
     removed_names: HashMap<Sym, Vec<PathId>>,
     /// The removed paths only text inside a module reaches by their bare name, with that
@@ -1901,16 +1888,18 @@ impl<'a> Matcher<'a> {
         let dependencies = shared.dependencies;
         let mut alive = HashSet::new();
         let mut names = head.locals.clone();
-        let quoted: HashSet<Sym> = head.quoted.values().flatten().copied().collect();
-        names.extend(&quoted);
-        let mut applied: HashMap<Box<[Sym]>, Vec<Sym>> = HashMap::new();
-        for (&id, crates) in &head.applied {
+        names.extend(&head.quoted);
+        let mut applied: HashMap<Box<[Sym]>, Vec<Rc<Generated>>> = HashMap::new();
+        for (&id, generated) in &head.applied {
             let segments = interner.segments(id);
             let owners = std::iter::successors(Some(segments), |rest| {
                 rest.get(1..).filter(|rest| !rest.is_empty())
             });
             for owner in owners {
-                applied.entry(Box::from(owner)).or_default().extend(crates);
+                applied
+                    .entry(Box::from(owner))
+                    .or_default()
+                    .extend(generated.iter().cloned());
             }
         }
         for &id in head.paths.iter().chain(&dependencies.paths) {
@@ -1976,9 +1965,8 @@ impl<'a> Matcher<'a> {
                 .copied()
                 .collect(),
             locals: &head.locals,
-            quoted,
+            quoted: &head.quoted,
             applied,
-            quoted_by_crate: &head.quoted,
             removed_names,
             scopes,
             removed_spellings,
@@ -2351,18 +2339,23 @@ impl<'a> Matcher<'a> {
             if self.alive.contains(syms.as_slice()) {
                 return Hit::Alive;
             }
+            let removed = self.removed.get(syms.as_slice());
+            let kinds = || {
+                removed
+                    .into_iter()
+                    .flatten()
+                    .map(|&id| self.interner.kind(id))
+            };
             if let [owner @ .., name] = syms.as_slice()
-                && self.applied.get(owner).is_some_and(|crates| {
-                    crates.iter().any(|krate| {
-                        self.quoted_by_crate
-                            .get(krate)
-                            .is_some_and(|names| names.contains(name))
-                    })
+                && self.applied.get(owner).is_some_and(|applied| {
+                    applied
+                        .iter()
+                        .any(|generated| generated.replaces(*name, kinds()))
                 })
             {
                 return Hit::Alive;
             }
-            if let Some(removed) = self.removed.get(syms.as_slice())
+            if let Some(removed) = removed
                 && let Some(id) = self.pick(removed.iter().copied(), own)
             {
                 return Hit::Removed(id);

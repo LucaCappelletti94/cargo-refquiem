@@ -537,6 +537,40 @@ fn a_member_a_workspace_proc_macro_applied_to_its_type_declares_is_not_reported(
 }
 
 #[test]
+fn a_member_a_standard_derive_provides_is_not_reported() {
+    let repo = Repo::new();
+    repo.write(
+        "src/lib.rs",
+        "pub struct Both;\nimpl Default for Both {\n    fn default() -> Self { Both }\n}\n\
+         impl PartialEq for Both {\n    fn eq(&self, _: &Self) -> bool { true }\n    \
+         fn ne(&self, _: &Self) -> bool { false }\n}\nimpl Both {\n    pub fn gone() {}\n}\n\
+         pub enum Gated { A }\nimpl Clone for Gated {\n    fn clone(&self) -> Self { Gated::A }\n}\n\
+         pub struct Plain;\nimpl Default for Plain {\n    fn default() -> Self { Plain }\n}\n\
+         #[derive(Hash)]\npub struct Block {\n    pub hash: u64,\n}\n",
+    );
+    repo.commit("start");
+    repo.write(
+        "src/lib.rs",
+        "#[derive(Debug, Default, std::cmp::PartialEq)]\npub struct Both;\n\
+         #[cfg_attr(not(test), derive(Clone))]\npub enum Gated { A }\n\
+         #[derive(Debug)]\npub struct Plain;\n#[derive(Hash)]\npub struct Block {}\n\
+         /// Calls `Both::default().sql(...)`, `Both::eq`, `Both::ne`, `Both::gone`,\n\
+         /// `Gated::clone`, `Plain::default` and the field `Block::hash`.\npub fn kept() {}\n",
+    );
+    repo.commit("derive the impls");
+
+    let rows: Vec<String> = found_by_path(&repo).into_iter().map(|m| m.0).collect();
+    assert_eq!(
+        rows,
+        [
+            "fixture::Block::hash",
+            "fixture::Both::gone",
+            "fixture::Plain::default"
+        ]
+    );
+}
+
+#[test]
 fn a_relative_path_to_a_generated_member_is_alive_after_its_crate_was_renamed() {
     let repo = Repo::new();
     repo.write(
