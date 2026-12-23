@@ -571,6 +571,40 @@ fn a_member_a_standard_derive_provides_is_not_reported() {
 }
 
 #[test]
+fn a_generated_member_is_not_reported_through_an_alias_of_its_type() {
+    let repo = Repo::new();
+    let aliases = "pub use inner::{Conn, Seed as Renamed};\npub mod all {\n    \
+                   pub use crate::inner::*;\n}\npub type Alias = inner::Seed;\n";
+    repo.write(
+        "src/lib.rs",
+        &format!(
+            "mod inner {{\n    pub struct Seed;\n    impl Default for Seed {{\n        \
+             fn default() -> Self {{ Seed }}\n    }}\n    \
+             impl Seed {{\n        pub fn gone() {{}}\n    }}\n    \
+             pub struct Conn;\n    impl Conn {{\n        pub fn establish() {{}}\n    }}\n}}\n{aliases}"
+        ),
+    );
+    repo.commit("start");
+    repo.write(
+        "src/lib.rs",
+        &format!(
+            "#[proc_macro_derive(Connection)]\n\
+             pub fn derive_connection(input: TokenStream) -> TokenStream {{\n    \
+             quote! {{ impl Connection for #name {{ fn establish() {{}} }} }}.into()\n}}\n\
+             mod inner {{\n    #[derive(Default)]\n    pub struct Seed;\n    \
+             #[derive(Connection)]\n    pub struct Conn;\n}}\n{aliases}\
+             /// Calls `crate::Conn::establish`, `crate::Renamed::default`,\n\
+             /// `crate::all::Seed::default`, `crate::Alias::default` and `crate::Alias::gone`.\n\
+             pub fn kept() {{}}\n"
+        ),
+    );
+    repo.commit("derive the impls");
+
+    let rows: Vec<String> = found_by_path(&repo).into_iter().map(|m| m.0).collect();
+    assert_eq!(rows, ["fixture::Alias::gone"]);
+}
+
+#[test]
 fn a_relative_path_to_a_generated_member_is_alive_after_its_crate_was_renamed() {
     let repo = Repo::new();
     repo.write(
