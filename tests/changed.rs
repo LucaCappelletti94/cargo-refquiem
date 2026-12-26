@@ -491,6 +491,8 @@ fn a_changed_signature_reports_only_text_speaking_of_it() {
         ("`is_known` answers a `bool`.", true),
         ("`is_known` answers `Result<bool, Error>`.", true),
         ("`is_known` has no `strict` mode.", true),
+        ("`is_known` needs `--features strict`.", true),
+        ("Pass --features strict to build `is_known`.", false),
         ("`is_known` drives it.\n\n## Modes\n\nPass `strict`.", false),
         ("```text\nfixture::is_known()\n```", true),
         ("```text\nfixture::is_known\n```", false),
@@ -515,7 +517,10 @@ fn a_rust_comment_reports_a_changed_signature_only_where_it_speaks_of_it() {
          fn listed() {}\n\
          \n\
          /* Stands in for `crate::gate::run_gate(\"a\")`. */\n\
-         fn stand_in() {}\n",
+         fn stand_in() {}\n\
+         \n\
+         // The ` key starts run_gate, strict or not.\n\
+         fn unclosed() {}\n",
     );
     let base = repo.commit("gate");
     repo.write(
