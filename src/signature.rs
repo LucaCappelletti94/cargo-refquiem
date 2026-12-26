@@ -177,6 +177,12 @@ mod tests {
             ("fn f(a: u8)", "fn f(b: u8)", vec!["a", "b"], false),
             ("fn f(a: &u8)", "fn f(a: &mut u8)", vec!["a", "mut"], true),
             ("fn f(a: u8, b: i8)", "fn f(b: i8, a: u8)", vec![], true),
+            (
+                "unsafe extern \"C\" fn f(a: u8)",
+                "unsafe extern \"C\" fn f(a: u8, ...)",
+                vec![],
+                true,
+            ),
             // The return type.
             ("fn f() -> u8", "fn f() -> u64", vec!["u64", "u8"], false),
             (
