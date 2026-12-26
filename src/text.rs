@@ -118,19 +118,22 @@ pub(crate) const KEYWORDS: [&str; 52] = [
 ];
 
 /// Mentions and suppression markers located in one source file.
+#[derive(Default)]
 pub(crate) struct Read {
     pub(crate) mentions: Vec<Spelled>,
     pub(crate) markers: Vec<MarkerName>,
     /// The ascending offsets where sections of the file start, at each comment, doc comment
     /// and string literal of Rust and at each heading of Markdown, a doc comment's included.
     pub(crate) sections: Vec<usize>,
+    /// Where each code span and uncompiled code block of its text starts and ends.
+    pub(crate) code: Vec<(usize, usize)>,
 }
 
 /// Every mention in a Rust source file's comments, documentation and strings.
 pub(crate) fn rust(source: &str, scan_commented_code: bool) -> Result<Read, MarkdownError> {
     let skip = ra_ap_rustc_lexer::strip_shebang(source).unwrap_or(0);
     let mut tokens = Vec::new();
-    let mut markers = Vec::new();
+    let mut read = Read::default();
     let mut offset = skip;
     for token in ra_ap_rustc_lexer::tokenize(&source[skip..], FrontmatterAllowed::Yes) {
         let len = usize::try_from(token.len).expect("token lengths fit in usize");
@@ -142,14 +145,12 @@ pub(crate) fn rust(source: &str, scan_commented_code: bool) -> Result<Read, Mark
                     ..
                 }
         ) {
-            marker_names(&source[offset..offset + len], offset, &mut markers);
+            marker_names(&source[offset..offset + len], offset, &mut read.markers);
         }
         tokens.push((offset, len, token.kind));
         offset += len;
     }
 
-    let mut out = Vec::new();
-    let mut sections = Vec::new();
     let mut attribute = Attribute::default();
     let mut i = 0;
     while i < tokens.len() {
@@ -162,16 +163,8 @@ pub(crate) fn rust(source: &str, scan_commented_code: bool) -> Result<Read, Mark
             _ => None,
         };
         if let Some(style) = doc {
-            sections.push(offset);
-            i = doc_run(
-                source,
-                &tokens,
-                i,
-                style,
-                scan_commented_code,
-                &mut out,
-                &mut sections,
-            )?;
+            read.sections.push(offset);
+            i = doc_run(source, &tokens, i, style, scan_commented_code, &mut read)?;
         } else {
             attribute.step(kind);
             let text = &source[offset..offset + len];
@@ -180,26 +173,26 @@ pub(crate) fn rust(source: &str, scan_commented_code: bool) -> Result<Read, Mark
                     doc_style: Some(_),
                     terminated: true,
                 } => {
-                    sections.push(offset);
+                    read.sections.push(offset);
                     let doc = Doc::from_block(source, offset, len);
                     markdown(
                         &doc.text,
                         |at| doc.file_offset(at),
                         Source::DocComment,
-                        &mut out,
-                        &mut sections,
+                        &mut read,
                     )?;
                 }
                 TokenKind::LineComment { doc_style: None } => {
-                    sections.push(offset);
-                    i = comment_run(source, &tokens, i, scan_commented_code, &mut out);
+                    read.sections.push(offset);
+                    i = comment_run(source, &tokens, i, scan_commented_code, &mut read);
                 }
                 TokenKind::BlockComment { .. } => {
-                    sections.push(offset);
+                    read.sections.push(offset);
                     let body = text.strip_prefix("/*").unwrap_or(text);
                     let body = body.strip_suffix("*/").unwrap_or(body);
                     if scan_commented_code || !is_code(body) {
-                        scan_prose(text, offset, comment(), &mut out);
+                        scan_prose(text, offset, comment(), &mut read.mentions);
+                        code_spans(text, offset, &mut read.code);
                     }
                 }
                 TokenKind::Literal {
@@ -212,20 +205,16 @@ pub(crate) fn rust(source: &str, scan_commented_code: bool) -> Result<Read, Mark
                         | LiteralKind::RawCStr { .. },
                     ..
                 } => {
-                    sections.push(offset);
-                    string_literal(text, offset, attribute.inside(), &mut out);
+                    read.sections.push(offset);
+                    string_literal(text, offset, attribute.inside(), &mut read.mentions);
                 }
                 _ => {}
             }
         }
         i += 1;
     }
-    sections.sort_unstable();
-    Ok(Read {
-        mentions: out,
-        markers,
-        sections,
-    })
+    read.sections.sort_unstable();
+    Ok(read)
 }
 
 /// Mentions in the string literal `text` at `offset`, read as an attribute argument when
@@ -249,7 +238,7 @@ fn comment_run(
     tokens: &[(usize, usize, TokenKind)],
     start: usize,
     scan_commented_code: bool,
-    out: &mut Vec<Spelled>,
+    read: &mut Read,
 ) -> usize {
     let (offset, len, _) = tokens[start];
     let mut lines = vec![(offset, len)];
@@ -262,20 +251,16 @@ fn comment_run(
         lines.push((o, l));
         last += 2;
     }
-    plain_run(source, &lines, scan_commented_code, out);
+    plain_run(source, &lines, scan_commented_code, read);
     last
 }
 
 /// Scans the consecutive `//` comment `lines` of `source` as comments, unless together they are
 /// commented-out code and `scan_commented_code` is off.
-fn plain_run(
-    source: &str,
-    lines: &[(usize, usize)],
-    scan_commented_code: bool,
-    out: &mut Vec<Spelled>,
-) {
+fn plain_run(source: &str, lines: &[(usize, usize)], scan_commented_code: bool, read: &mut Read) {
     let body: Vec<&str> = lines.iter().map(|&(o, l)| &source[o + 2..o + l]).collect();
     if scan_commented_code || !is_code(&body.join("\n")) {
+        let out = &mut read.mentions;
         let from = out.len();
         for &(o, l) in lines {
             scan(&source[o..o + l], o, comment(), out);
@@ -284,6 +269,25 @@ fn plain_run(
         let text = &source[first..o + l];
         removal::drop_records(text, first, &[Segment::Text(0..text.len())], out, from);
         comment_examples(source, lines, out);
+        code_spans(text, first, &mut read.code);
+    }
+}
+
+/// Adds to `out` where the code between two runs of as many backticks in the comment `text` at
+/// `base` starts and ends.
+fn code_spans(text: &str, base: usize, out: &mut Vec<(usize, usize)>) {
+    let mut fences = text.split_inclusive(|c| c != '`').scan(0, |at, piece| {
+        let ticks = piece.bytes().take_while(|&byte| byte == b'`').count();
+        let start = *at;
+        *at += piece.len();
+        Some((start, ticks))
+    });
+    while let Some((start, ticks)) = fences.by_ref().find(|&(_, ticks)| ticks > 0) {
+        let mut rest = fences.clone();
+        if let Some((end, _)) = rest.find(|&(_, closing)| closing == ticks) {
+            out.push((base + start + ticks, base + end));
+            fences = rest;
+        }
     }
 }
 
@@ -306,15 +310,14 @@ fn identifier_body(text: &str) -> Option<(usize, usize)> {
 /// Reads the doc comment of `style` starting at token `start`, a doc comment line or a doc
 /// attribute, across whitespace, plain comments and attributes of the same style, the strings
 /// of `doc = "…"` arguments counting as doc lines, and returns its last token. Plain comments
-/// inside it are scanned as comments, and its headings start `sections`.
+/// inside it are scanned as comments.
 fn doc_run(
     source: &str,
     tokens: &[(usize, usize, TokenKind)],
     start: usize,
     style: DocStyle,
     scan_commented_code: bool,
-    out: &mut Vec<Spelled>,
-    sections: &mut Vec<usize>,
+    read: &mut Read,
 ) -> Result<usize, MarkdownError> {
     const PREFIX: usize = 3;
     let mut lines: Vec<(usize, &str)> = Vec::new();
@@ -364,8 +367,7 @@ fn doc_run(
         &doc.text,
         |at| doc.file_offset(at),
         Source::DocComment,
-        out,
-        sections,
+        read,
     )?;
     // Plain comments on consecutive lines form one run, as they do outside a doc comment.
     let consecutive = |&(o, l): &(usize, usize), &(next, _): &(usize, usize)| {
@@ -373,7 +375,7 @@ fn doc_run(
         gap.trim().is_empty() && gap.matches('\n').count() == 1
     };
     for run in plain.chunk_by(consecutive) {
-        plain_run(source, run, scan_commented_code, out);
+        plain_run(source, run, scan_commented_code, read);
     }
     Ok(last)
 }
@@ -469,14 +471,9 @@ impl Attribute {
 
 /// Every mention in a Markdown file.
 pub(crate) fn markdown_file(source: &str) -> Result<Read, MarkdownError> {
-    let mut out = Vec::new();
-    let mut sections = Vec::new();
-    let markers = markdown(source, |at| at, Source::Markdown, &mut out, &mut sections)?;
-    Ok(Read {
-        mentions: out,
-        markers,
-        sections,
-    })
+    let mut read = Read::default();
+    read.markers = markdown(source, |at| at, Source::Markdown, &mut read)?;
+    Ok(read)
 }
 
 fn comment() -> Context {
@@ -562,14 +559,13 @@ fn keep_label(link: BrokenLink<'_>) -> Option<(CowStr<'_>, CowStr<'_>)> {
 #[cfg(test)]
 pub(crate) const FAILING_MARKDOWN: &str = "refquiem-test-reader-failure";
 
-/// Mentions in Markdown `text`, whose offsets `map` turns into file offsets, adding where its
-/// headings start to `sections`.
+/// Adds to `read` what Markdown `text` holds, its offsets turned into file offsets by `map`,
+/// apart from its markers, which it returns.
 fn markdown(
     text: &str,
     map: impl Fn(usize) -> usize,
     source: Source,
-    out: &mut Vec<Spelled>,
-    sections: &mut Vec<usize>,
+    read: &mut Read,
 ) -> Result<Vec<MarkerName>, MarkdownError> {
     let mut found = std::panic::catch_unwind(|| {
         #[cfg(test)]
@@ -583,9 +579,12 @@ fn markdown(
     for mut path in found.mentions {
         path.start = map(path.start);
         path.end = map(path.end);
-        out.push(path);
+        read.mentions.push(path);
     }
-    sections.extend(found.sections.into_iter().map(&map));
+    read.sections.extend(found.sections.into_iter().map(&map));
+    let code = found.code.into_iter();
+    read.code
+        .extend(code.map(|(start, end)| (map(start), map(end))));
     for marker in &mut found.markers {
         marker.start = map(marker.start);
     }
@@ -603,6 +602,7 @@ fn markdown_mentions(text: &str, source: Source) -> Read {
     let mut found = Vec::new();
     let mut markers = Vec::new();
     let mut sections = Vec::new();
+    let mut code = Vec::new();
     let mut declared = HashSet::new();
     let mut segments = Vec::new();
     for (event, range) in events.by_ref() {
@@ -640,22 +640,21 @@ fn markdown_mentions(text: &str, source: Source) -> Read {
                 );
             }
             Event::End(TagEnd::Link) => in_label_link = false,
-            Event::Code(_) if !in_label_link => {
+            Event::Code(_) => {
                 let raw = &text[range.clone()];
                 let inner = raw.trim_start_matches('`');
                 let at = range.start + raw.len() - inner.len();
-                scan(
-                    inner.trim_end_matches('`'),
-                    at,
-                    in_context(Kind::CodeSpan),
-                    &mut found,
-                );
+                let inner = inner.trim_end_matches('`');
+                code.push((at, at + inner.len()));
+                if !in_label_link {
+                    scan(inner, at, in_context(Kind::CodeSpan), &mut found);
+                }
             }
             // Label and autolink text repeats its link at the same offset, which grouping drops.
             Event::Text(_) => {
                 let kind = match &mut block {
                     Some(block) => {
-                        block.read(range.clone());
+                        block.read(range.clone(), &mut code);
                         Kind::CodeBlock {
                             compiled: block.compiled,
                         }
@@ -693,6 +692,7 @@ fn markdown_mentions(text: &str, source: Source) -> Read {
         mentions: found,
         markers,
         sections,
+        code,
     }
 }
 
@@ -764,7 +764,11 @@ impl Block {
         }
     }
 
-    fn read(&mut self, range: std::ops::Range<usize>) {
+    /// Extends the block by the text at `range`, adding it to `code` unless rustdoc compiles it.
+    fn read(&mut self, range: std::ops::Range<usize>, code: &mut Vec<(usize, usize)>) {
+        if !self.compiled {
+            code.push((range.start, range.end));
+        }
         let start = self.span.map_or(range.start, |(start, _)| start);
         self.span = Some((start, range.end));
     }
