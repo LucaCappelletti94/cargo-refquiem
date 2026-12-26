@@ -441,10 +441,30 @@ impl Definer<'_> {
         hash.0
     }
 
-    /// Writes each token of `range` that starts outside `holes` into `hash`, comments,
-    /// whitespace and a comma before a closing delimiter left out, and each path of `named`
-    /// as the path of the item it names.
-    fn feed(&self, hash: &mut Fnv, (start, stop): Range, holes: &[Range]) {
+    /// Writes the [`Self::tokens`] of `range` outside `holes` into `hash`.
+    fn feed(&self, hash: &mut Fnv, range: Range, holes: &[Range]) {
+        self.tokens(range, holes, |token| {
+            hash.write(token.as_bytes());
+            hash.write(&[0xff]);
+        });
+    }
+
+    /// The [`Self::tokens`] of `range` joined by single spaces.
+    pub(crate) fn spelled(&self, range: Range) -> String {
+        let mut out = String::new();
+        self.tokens(range, &[], |token| {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(token);
+        });
+        out
+    }
+
+    /// Hands `each` every token of `range` that starts outside `holes`, comments, whitespace
+    /// and a comma before a closing delimiter left out, and each path of `named` as the path
+    /// of the item it names.
+    fn tokens(&self, (start, stop): Range, holes: &[Range], mut each: impl FnMut(&str)) {
         use ra_ap_rustc_lexer::TokenKind;
 
         let Some(text) = self.source.get(start..stop) else {
@@ -487,21 +507,20 @@ impl Definer<'_> {
                         | TokenKind::Gt
                 );
                 if comma && !closing {
-                    hash.write(b",\xff");
+                    each(",");
                 }
                 comma = token.kind == TokenKind::Comma;
                 if let Some(path) = named.next_if(|named| named.start == at) {
                     for (index, segment) in path.item.split("::").enumerate() {
                         if index > 0 {
-                            hash.write(b":\xff:\xff");
+                            each(":");
+                            each(":");
                         }
-                        hash.write(segment.as_bytes());
-                        hash.write(&[0xff]);
+                        each(segment);
                     }
                     renamed_until = path.end;
                 } else if !comma {
-                    hash.write(&self.source.as_bytes()[at..at + len]);
-                    hash.write(&[0xff]);
+                    each(&self.source[at..at + len]);
                 }
             }
             at += len;
@@ -562,7 +581,10 @@ fn field_holes(fields: &Fields, holes: &mut Vec<Range>) {
 }
 
 /// Where a function's signature starts, at its first qualifier.
-fn signature_start(defaultness: Option<&Token![default]>, signature: &syn::Signature) -> usize {
+pub(crate) fn signature_start(
+    defaultness: Option<&Token![default]>,
+    signature: &syn::Signature,
+) -> usize {
     let safety = match &signature.safety {
         syn::Safety::Safe(t) => Some(t.span),
         syn::Safety::Unsafe(t) => Some(t.span),

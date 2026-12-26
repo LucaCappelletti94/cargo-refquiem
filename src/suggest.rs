@@ -13,6 +13,11 @@ pub(crate) struct Outcome {
     pub(crate) candidates: Vec<PathId>,
 }
 
+/// The parameter types and return type `index` declares for the function `id`.
+fn types(index: &Index, id: PathId) -> Option<&str> {
+    index.signatures.get(&id)?.types.as_deref()
+}
+
 /// Applies the rules to head names introduced after the removed name.
 pub(crate) fn suggest(
     interner: &Interner,
@@ -46,13 +51,14 @@ pub(crate) fn suggest(
         let (&other, other_parent) = split(id);
         other_parent == parent && within_distance(interner.name(name), interner.name(other))
     };
-    let signature = before.signatures.get(&removed);
+    let signature = types(before, removed);
     let same_signature = |id: PathId| {
         matches!(
             kind,
             ItemKind::Function | ItemKind::SqlFunction | ItemKind::Method
         ) && split(id).1 == parent
-            && signature.is_some_and(|signature| head.signatures.get(&id) == Some(signature))
+            && signature.is_some()
+            && signature == types(head, id)
     };
     let tables = before.tables.get(&removed).copied().unwrap_or(0);
     let same_table = |id: PathId| {

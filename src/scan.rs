@@ -9,14 +9,14 @@ use std::rc::Rc;
 use gix::ObjectId;
 
 use crate::cache::FileCache;
-use crate::changed::{Changed, Members, Seen};
+use crate::changed::{Changed, Members, Seen, Start};
 use crate::config::{self, Category, Config, Filter, load_custom};
-use crate::definition::Definition;
 use crate::deps::{self, Removal, Scratch};
 use crate::git::{self, Head, Snapshot, TreeSnapshot, Trees, WorkTreeSnapshot};
 use crate::index::{Generated, Index, Indexer};
 use crate::intern::{Interner, PathId, Sym};
 use crate::parse::SERDE_MARKER;
+use crate::signature::{self, Resigned};
 use crate::text::{self, Named, PageUrl, Spelled};
 use crate::{
     ChangedItem, Context, Error, Group, HashMap, HashSet, ItemKind, Kind, Level, Mention, Options,
@@ -90,7 +90,7 @@ struct IndexedRange {
     /// and head lacks, `None` when the commit is absent or its tree could not be read entirely.
     boundary: HashMap<ObjectId, Option<HashSet<PathId>>>,
     /// What the asked starting revision declares, empty when none was asked.
-    start_definitions: HashMap<PathId, Definition>,
+    declared: Start,
     /// The paths some tree has where head lacks them that only text inside a module reaches by
     /// their bare name, with that module.
     scopes: HashMap<PathId, Box<[Sym]>>,
@@ -386,7 +386,7 @@ fn changes(
         interner,
         shared.head_index,
         &shared.dependencies.paths,
-        &walk.start_definitions,
+        &walk.declared,
         shared.config.changed.compare(),
     )
 }
@@ -763,7 +763,7 @@ fn index_range(
     let start_tree = start
         .and_then(|start| commits.iter().find(|commit| commit.id == start))
         .map(|commit| commit.tree);
-    let mut start_definitions = HashMap::new();
+    let mut declared = Start::default();
     let mut states = States::default();
     let mut exposed = HashSet::new();
     let mut widest: HashMap<PathId, Vec<Sym>> = HashMap::new();
@@ -810,7 +810,10 @@ fn index_range(
         });
         let next = states.add_tree(missing, index.complete);
         if start_tree == Some(commit.tree) {
-            start_definitions = std::mem::take(&mut index.definitions);
+            declared = Start {
+                definitions: std::mem::take(&mut index.definitions),
+                signatures: std::mem::take(&mut index.signatures),
+            };
         }
         *slot = Some(next);
         states.slot_of.push(next);
@@ -843,7 +846,7 @@ fn index_range(
         states,
         first_seen,
         boundary,
-        start_definitions,
+        declared,
         scopes: restricted(widest, &exposed, &indexer.interner),
     })
 }
@@ -1137,14 +1140,14 @@ fn find_mentions(
         if filter.skips_text(source) {
             continue;
         }
-        let read = if is_rust {
+        let mut read = if is_rust {
             text::rust(source, filter.scan_commented_code)
         } else {
             text::markdown_file(source)
         }
         .map_err(|_| Error::Markdown { path: file.clone() })?;
         let starts = text::line_starts(source);
-        for marker in read.markers {
+        for marker in read.markers.drain(..) {
             let (line, column) = text::line_column(&starts, source, marker.start);
             markers.push(Marker {
                 file: file.clone(),
@@ -1164,7 +1167,7 @@ fn find_mentions(
         };
         let mut carried = None;
         let file_module = head.file_modules.get(&file);
-        let mut sections = Sections::new(matcher, &read.mentions, &read.sections);
+        let mut sections = Sections::new(matcher, source, &read);
         for path in &read.mentions {
             let module = file_module.map(|module| module.at(path.start));
             let mention = |uppercase| {
@@ -1200,6 +1203,7 @@ fn find_mentions(
                 && match changed.seen(item, module) {
                     Seen::Nothing => false,
                     Seen::Beside(members) => sections.describe(path.start, item, members),
+                    Seen::Resigned(change) => sections.speak(path, change),
                     Seen::Changed => true,
                 }
             {
@@ -1221,30 +1225,50 @@ fn find_mentions(
 /// name standing alone or qualified by `Self` or a generic parameter.
 type Spoken = (Option<Sym>, Sym);
 
-/// The names each section of a file spells, computed on first use.
+/// The names and words each section of a file spells, computed on first use.
 struct Sections<'r, 'm> {
     matcher: &'r Matcher<'m>,
-    mentions: &'r [Spelled],
-    starts: &'r [usize],
+    source: &'r str,
+    read: &'r text::Read,
     names: Option<HashMap<usize, HashSet<Spoken>>>,
+    words: Option<HashMap<usize, HashSet<&'r str>>>,
 }
 
 impl<'r, 'm> Sections<'r, 'm> {
-    /// The sections of a file starting at `starts` and spelling `mentions`, read with the
-    /// item names and generic parameters `matcher` knows.
-    fn new(matcher: &'r Matcher<'m>, mentions: &'r [Spelled], starts: &'r [usize]) -> Self {
+    /// The sections of the file `source` holding what `read` found, read with the item names
+    /// and generic parameters `matcher` knows.
+    fn new(matcher: &'r Matcher<'m>, source: &'r str, read: &'r text::Read) -> Self {
         Self {
             matcher,
-            mentions,
-            starts,
+            source,
+            read,
             names: None,
+            words: None,
         }
+    }
+
+    /// Whether `path`, naming a function whose signature underwent `change`, is a call that
+    /// change may break or sits in a section spelling a word it touched.
+    fn speak(&mut self, path: &Spelled, change: &Resigned) -> bool {
+        if change.params && is_call(&self.source[path.end..], path.context.kind) {
+            return true;
+        }
+        let (source, read) = (self.source, self.read);
+        self.words
+            .get_or_insert_with(|| section_words(source, read))
+            .get(&section(&read.sections, path.start))
+            .is_some_and(|words| {
+                change
+                    .words
+                    .iter()
+                    .any(|word| words.contains(word.as_str()))
+            })
     }
 
     /// Whether the section holding offset `at` names enough `members` of `item` to describe
     /// its change.
     fn describe(&mut self, at: usize, item: PathId, members: Members<'_>) -> bool {
-        let (matcher, mentions, starts) = (self.matcher, self.mentions, self.starts);
+        let (matcher, mentions, starts) = (self.matcher, &self.read.mentions, &self.read.sections);
         let owner = matcher.interner.segments(item).last().copied();
         self.names
             .get_or_insert_with(|| section_names(matcher, mentions, starts))
@@ -1288,6 +1312,46 @@ fn section_names(
         }
     }
     named
+}
+
+/// Whether `after`, the text following a function's name in a `kind` of text, passes it
+/// arguments. Outside a code block `()` only marks the name as a function's, as `(...)` does
+/// anywhere.
+fn is_call(after: &str, kind: Kind) -> bool {
+    let Some(arguments) = after.strip_prefix('(') else {
+        return false;
+    };
+    let arguments = arguments.split(')').next().unwrap_or_default().trim();
+    if arguments.is_empty() {
+        matches!(kind, Kind::CodeBlock { .. })
+    } else {
+        !arguments.chars().all(|c| matches!(c, '.' | '…'))
+    }
+}
+
+/// The words of code each section of `source` spells in the code spans, uncompiled code blocks
+/// and mentions of `read`, keyed by [`section`].
+fn section_words<'r>(source: &'r str, read: &'r text::Read) -> HashMap<usize, HashSet<&'r str>> {
+    let mut spoken: HashMap<usize, HashSet<&str>> = HashMap::new();
+    for &(start, end) in &read.code {
+        spoken
+            .entry(section(&read.sections, start))
+            .or_default()
+            .extend(signature::words(&source[start..end]));
+    }
+    for path in &read.mentions {
+        let words = match &path.named {
+            _ if path.context.kind == (Kind::CodeBlock { compiled: true }) => continue,
+            Named::Path => path.segments.last(),
+            Named::Name { word, .. } => Some(word),
+            _ => None,
+        };
+        spoken
+            .entry(section(&read.sections, path.start))
+            .or_default()
+            .extend(words.map(String::as_str));
+    }
+    spoken
 }
 
 /// The section of a file holding offset `at`, as the number of `sections` starting at or

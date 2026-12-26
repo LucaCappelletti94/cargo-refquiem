@@ -24,6 +24,7 @@ mod removal;
 mod resolve;
 mod scan;
 mod serde_names;
+mod signature;
 mod stdlib;
 mod suggest;
 mod text;

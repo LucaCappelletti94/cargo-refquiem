@@ -1,9 +1,19 @@
 //! Items a range changed without removing them, and the spellings that name exactly one of them.
 
+use std::rc::Rc;
+
 use crate::definition::{Definition, Member, Reach};
 use crate::index::Index;
 use crate::intern::{Interner, PathId, Sym};
+use crate::signature::{Resigned, Signature};
 use crate::{ChangedPart, HashMap, HashSet, ItemKind};
+
+/// What the range's starting revision declares.
+#[derive(Default)]
+pub(crate) struct Start {
+    pub(crate) definitions: HashMap<PathId, Definition>,
+    pub(crate) signatures: HashMap<PathId, Rc<Signature>>,
+}
 
 /// The items head declares differently from the range's starting revision.
 #[derive(Default)]
@@ -13,6 +23,9 @@ pub(crate) struct Changed {
     /// The changed enums, structs and traits whose shape the range changed only in their
     /// members, which text sees as far as it sees the members.
     framed: HashMap<PathId, Framed>,
+    /// The functions and methods of which the range changed the signature alone, or also the
+    /// body where bodies are not compared.
+    resigned: HashMap<PathId, Resigned>,
     /// The changed item each path suffix of two or more segments names, `None` when the
     /// suffix also ends a path standing for another item.
     by_suffix: HashMap<Box<[Sym]>, Option<PathId>>,
@@ -60,6 +73,9 @@ pub(crate) enum Seen<'c> {
     /// the range, those [`Members`] yields. Members added beside the ones it reaches make one,
     /// and so does a change to members no `pub` reaches for text outside every module.
     Beside(Members<'c>),
+    /// A changed signature, which text describes only as a call with arguments or beside the
+    /// words that changed.
+    Resigned(&'c Resigned),
     /// A change to the item it reaches.
     Changed,
 }
@@ -129,15 +145,19 @@ impl Changed {
         interner: &Interner,
         head: &Index,
         dependencies: &HashSet<PathId>,
-        start: &HashMap<PathId, Definition>,
+        start: &Start,
         compare: ChangedPart,
     ) -> Self {
         let parts: HashMap<PathId, ChangedPart> = head
             .definitions
             .iter()
-            .filter_map(|(&id, &after)| Some((id, changed(*start.get(&id)?, after, compare)?)))
+            .filter_map(|(&id, &after)| {
+                let before = *start.definitions.get(&id)?;
+                Some((id, changed(before, after, compare)?))
+            })
             .collect();
-        let framed = framed(interner, &head.definitions, start, &parts);
+        let framed = framed(interner, &head.definitions, &start.definitions, &parts);
+        let resigned = resigned(interner, head, start, &parts, compare);
         let mut by_suffix: HashMap<Box<[Sym]>, Option<PathId>> = HashMap::new();
         let mut by_name: HashMap<Sym, Vec<Carrier>> = HashMap::new();
         for &id in &head.paths {
@@ -195,6 +215,7 @@ impl Changed {
         Self {
             parts,
             framed,
+            resigned,
             by_suffix,
             by_name,
         }
@@ -231,6 +252,9 @@ impl Changed {
     /// Markdown, may describe members no `pub` reaches, so a change to them counts only where
     /// it names one.
     pub(crate) fn seen<'c>(&'c self, item: PathId, module: Option<&'c [Sym]>) -> Seen<'c> {
+        if let Some(resigned) = self.resigned.get(&item) {
+            return Seen::Resigned(resigned);
+        }
         let Some(framed) = self.framed.get(&item) else {
             return Seen::Changed;
         };
@@ -288,6 +312,40 @@ fn changed(before: Definition, after: Definition, compare: ChangedPart) -> Optio
     } else {
         None
     }
+}
+
+/// The functions and methods of `parts` whose change `compare` looks at is one of signature
+/// alone, each with what changed in it. The name of the function and the owner of a method are
+/// no part of that, as any text naming the function may spell them.
+fn resigned(
+    interner: &Interner,
+    head: &Index,
+    start: &Start,
+    parts: &HashMap<PathId, ChangedPart>,
+    compare: ChangedPart,
+) -> HashMap<PathId, Resigned> {
+    parts
+        .iter()
+        .filter_map(|(&id, &part)| {
+            let (before, after) = (start.definitions[&id], head.definitions[&id]);
+            // A field sharing the path of a method may be what changed.
+            let shared = before.member.is_some() || after.member.is_some();
+            let bodies = compare >= ChangedPart::Body && before.body != after.body;
+            if part != ChangedPart::Shape || shared || bodies {
+                return None;
+            }
+            let mut resigned = start
+                .signatures
+                .get(&id)?
+                .changed(head.signatures.get(&id)?)?;
+            let segments = interner.segments(id);
+            let spelled = 1 + usize::from(interner.kind(id) == ItemKind::Method);
+            for &own in segments.iter().rev().take(spelled) {
+                resigned.words.remove(interner.name(own));
+            }
+            Some((id, resigned))
+        })
+        .collect()
 }
 
 /// The items of `parts` whose shape `after` differs from `before` only in their members, each

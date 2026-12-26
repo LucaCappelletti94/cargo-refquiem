@@ -15,6 +15,7 @@ use crate::git::{ManifestDirs, Snapshot, Trees};
 use crate::intern::{Interner, PathId, Sym};
 use crate::manifest::{self, Manifests, Member, TargetKind, join};
 use crate::parse::{self, FileItems, IncludeBase};
+use crate::signature::Signature;
 use crate::{Error, HashMap, HashSet, ItemKind, entry, expand, stdlib};
 
 /// The paths of one snapshot.
@@ -46,8 +47,8 @@ pub(crate) struct Index {
     /// At head, the string literals of the impl blocks of each type with a hand-written
     /// `Serialize` or `Deserialize` impl, by the type's path.
     pub(crate) written_by_hand: HashMap<Box<[Sym]>, HashSet<Sym>>,
-    /// The signature of every function, method and trait method, as the parser records it.
-    pub(crate) signatures: HashMap<PathId, Rc<str>>,
+    /// The signature of every function and method, merged over the declarations of one path.
+    pub(crate) signatures: HashMap<PathId, Rc<Signature>>,
     /// What each declared item says, merged over the declarations of one path.
     pub(crate) definitions: HashMap<PathId, ItemDefinition>,
     /// The path each re-export, alias copy or lent member stands for.
@@ -163,7 +164,7 @@ struct Contribution {
     proc_macros: Vec<Sym>,
     /// The string literals of the workspace's impl blocks whose self type resolves.
     literals: Vec<ImplLiterals>,
-    signatures: Vec<(PathId, Rc<str>)>,
+    signatures: Vec<(PathId, Rc<Signature>)>,
     definitions: Vec<(PathId, ItemDefinition)>,
     failure: Option<String>,
     /// The digest of the fields an alias resolution reads from this contribution.
@@ -1272,7 +1273,7 @@ impl Indexer {
                 out.scopes
                     .push(reach.scope(module.len() + decl.depth).unwrap_or(0));
                 out.signatures
-                    .extend(decl.signature.as_deref().map(|s| (id, Rc::from(s))));
+                    .extend(decl.signature.clone().map(|s| (id, Rc::new(s))));
                 out.definitions
                     .extend(decl.definition.map(|definition| (id, definition)));
             }
@@ -1396,7 +1397,7 @@ impl Indexer {
                         .count();
                     out.scopes.push(scope);
                     out.signatures
-                        .extend(member.signature.as_deref().map(|s| (id, Rc::from(s))));
+                        .extend(member.signature.clone().map(|s| (id, Rc::new(s))));
                     out.definitions
                         .extend(member.definition.map(|definition| (id, definition)));
                     if member.is_public() && source.is_none() {
@@ -2493,12 +2494,13 @@ fn absorb(contribution: &Contribution, index: &mut Index, stack: &mut Vec<Rc<Vis
             .and_modify(|widest| *widest = (*widest).min(scope))
             .or_insert(scope);
     }
-    index.signatures.extend(
-        contribution
+    for (id, signature) in &contribution.signatures {
+        index
             .signatures
-            .iter()
-            .map(|(id, signature)| (*id, Rc::clone(signature))),
-    );
+            .entry(*id)
+            .and_modify(|merged| Rc::make_mut(merged).merge(signature))
+            .or_insert_with(|| Rc::clone(signature));
+    }
     for &(id, definition) in &contribution.definitions {
         index
             .definitions

@@ -4,10 +4,11 @@ use proc_macro2::{TokenStream, TokenTree};
 use serde::{Deserialize, Serialize};
 use syn::parse::{ParseStream, Parser};
 use syn::visit::Visit;
-use syn::{Attribute, Fields, ImplItem, Item, TraitItem, Type, UseTree, Visibility};
+use syn::{Attribute, Fields, ImplItem, Item, Token, TraitItem, Type, UseTree, Visibility};
 
-use crate::definition::{Definer, Definition, Reach};
+use crate::definition::{Definer, Definition, Reach, signature_start};
 use crate::resolve::{self, Named};
+use crate::signature::{Param, Signature};
 use crate::{HashSet, ItemKind, serde_names::Container};
 
 /// The segment before a serialized spelling in a path, which no identifier can spell.
@@ -86,8 +87,8 @@ pub(crate) struct Decl {
     /// How many leading segments of `path` name the module `reach` counts from, the one
     /// declaring the item or its owner.
     pub(crate) depth: usize,
-    /// For a function or trait method, its parameter types and return type as normalized tokens.
-    pub(crate) signature: Option<String>,
+    /// The signature of a function or trait method.
+    pub(crate) signature: Option<Signature>,
     /// What it says, for an item a range can change without removing it.
     pub(crate) definition: Option<Definition>,
     /// The line of its name in the parsed text.
@@ -123,8 +124,8 @@ pub(crate) struct ImplMember {
     /// The modules that can name it, counted from the module of its impl block, as far as the
     /// trait for an item of a trait impl.
     pub(crate) reach: Reach,
-    /// An inherent method's signature.
-    pub(crate) signature: Option<String>,
+    /// The signature of a method.
+    pub(crate) signature: Option<Signature>,
     pub(crate) definition: Option<Definition>,
     /// The line of its name.
     pub(crate) line: u32,
@@ -327,7 +328,7 @@ impl Collector<'_> {
                     let name = item.sig.ident.to_string();
                     self.decl(&item.sig.ident, ItemKind::Function, &item.vis);
                     let end = item.block.brace_token.span.open().byte_range().start;
-                    let signature = self.signature(&item.sig, end);
+                    let signature = self.signature(None, &item.sig, end);
                     self.sign(&[&name], ItemKind::Function, signature);
                     let definition = self.definer().function(
                         &item.attrs,
@@ -484,7 +485,7 @@ impl Collector<'_> {
     }
 
     /// Records `signature` on the latest declaration of `names` with `kind`.
-    fn sign(&mut self, names: &[&str], kind: ItemKind, signature: String) {
+    fn sign(&mut self, names: &[&str], kind: ItemKind, signature: Signature) {
         if let Some(decl) = self.latest(names, kind) {
             decl.signature = Some(signature);
         }
@@ -521,15 +522,36 @@ impl Collector<'_> {
         }
     }
 
-    /// The parameter types and return type of `signature` as normalized tokens, `end` being
-    /// where the function's body or `;` starts.
-    fn signature(&self, signature: &syn::Signature, end: usize) -> String {
+    /// What `signature` says, `end` being where the function's body or `;` starts.
+    fn signature(
+        &self,
+        defaultness: Option<&Token![default]>,
+        signature: &syn::Signature,
+        end: usize,
+    ) -> Signature {
+        let definer = self.definer();
         let close = signature.paren_token.span.close().byte_range().start;
         let mut params = Vec::new();
+        let mut declared = Vec::new();
         for pair in signature.inputs.pairs() {
             let stop = pair
                 .punct()
                 .map_or(close, |comma| comma.span.byte_range().start);
+            let mut names = Vec::new();
+            let start = match pair.value() {
+                syn::FnArg::Receiver(receiver) => match &receiver.kind {
+                    syn::ReceiverKind::Reference(and, _, _) => and.span.byte_range().start,
+                    _ => receiver.self_token.span.byte_range().start,
+                },
+                syn::FnArg::Typed(typed) => {
+                    bound_names(&typed.pat, &mut names);
+                    typed.colon_token.span.byte_range().end
+                }
+            };
+            declared.push(Param {
+                names,
+                ty: definer.spelled((start, stop)),
+            });
             params.push(match pair.value() {
                 syn::FnArg::Receiver(receiver) => match &receiver.kind {
                     syn::ReceiverKind::Typed(colon, _) => {
@@ -546,19 +568,39 @@ impl Collector<'_> {
         }
         if signature.variadic.is_some() {
             params.push("...".to_owned());
+            declared.push(Param {
+                names: Vec::new(),
+                ty: "...".to_owned(),
+            });
         }
-        let output = match &signature.output {
-            syn::ReturnType::Default => String::new(),
+        let clause = signature
+            .generics
+            .where_clause
+            .as_ref()
+            .map_or(end, |clause| clause.where_token.span.byte_range().start);
+        let (types, output) = match &signature.output {
+            syn::ReturnType::Default => (String::new(), String::new()),
             syn::ReturnType::Type(arrow, _) => {
-                let stop = signature
-                    .generics
-                    .where_clause
-                    .as_ref()
-                    .map_or(end, |clause| clause.where_token.span.byte_range().start);
-                format!(" -> {}", self.tokens(arrow.spans[1].byte_range().end, stop))
+                let start = arrow.spans[1].byte_range().end;
+                (
+                    format!(" -> {}", self.tokens(start, clause)),
+                    definer.spelled((start, clause)),
+                )
             }
         };
-        format!("({}){output}", params.join(", "))
+        let open = signature.paren_token.span.open().byte_range().start;
+        let name = signature.ident.span().byte_range();
+        let rest = [
+            (signature_start(defaultness, signature), name.start),
+            (name.end, open),
+            (clause, end),
+        ];
+        Signature {
+            types: Some(format!("({}){types}", params.join(", "))),
+            params: declared,
+            output,
+            rest: rest.map(|range| definer.spelled(range)).join(" "),
+        }
     }
 
     /// The tokens of the source between `start` and `stop`, joined by single spaces.
@@ -704,7 +746,7 @@ impl Collector<'_> {
                     let name = item.sig.ident.to_string();
                     self.decl(&item.sig.ident, function, &item.vis);
                     let end = item.semi_token.span.byte_range().start;
-                    let signature = self.signature(&item.sig, end);
+                    let signature = self.signature(None, &item.sig, end);
                     self.sign(&[&name], function, signature);
                     let definition = self.definer().function(
                         &item.attrs,
@@ -820,7 +862,8 @@ impl Collector<'_> {
                         |block| block.brace_token.span.open().byte_range().start,
                     );
                     let name = f.sig.ident.to_string();
-                    signatures.push((name.clone(), self.signature(&f.sig, end)));
+                    let signature = self.signature(f.modifiers.defaultness.as_ref(), &f.sig, end);
+                    signatures.push((name.clone(), signature));
                     let definition = self.definer().function(
                         &f.attrs,
                         f.modifiers.defaultness.as_ref(),
@@ -916,7 +959,7 @@ impl Collector<'_> {
                 });
             }
         }
-        // A trait's items are as visible as the trait, and their signatures are the trait's.
+        // A trait's items are as visible as the trait.
         let definer = self.definer();
         let items = item
             .items
@@ -931,19 +974,18 @@ impl Collector<'_> {
                 )),
                 ImplItem::Fn(f) => {
                     let end = f.block.brace_token.span.open().byte_range().start;
-                    let signature = (!of_trait).then(|| self.signature(&f.sig, end));
-                    let definition = definer.function(
-                        &f.attrs,
-                        f.modifiers.defaultness.as_ref(),
-                        &f.sig,
-                        Some(&f.block),
-                        None,
-                    );
+                    let defaultness = f.modifiers.defaultness.as_ref();
+                    let mut signature = self.signature(defaultness, &f.sig, end);
+                    if of_trait {
+                        signature.types = None;
+                    }
+                    let definition =
+                        definer.function(&f.attrs, defaultness, &f.sig, Some(&f.block), None);
                     Some((
                         &f.sig.ident,
                         ItemKind::Method,
                         &f.vis,
-                        signature,
+                        Some(signature),
                         definition,
                     ))
                 }
@@ -1507,7 +1549,10 @@ mod tests {
     fn named(out: &FileItems) -> Vec<(Vec<String>, ItemKind, bool, Option<String>)> {
         out.items
             .iter()
-            .map(|d| (d.path.clone(), d.kind, d.is_public(), d.signature.clone()))
+            .map(|d| {
+                let types = d.signature.as_ref().and_then(|s| s.types.clone());
+                (d.path.clone(), d.kind, d.is_public(), types)
+            })
             .collect()
     }
 
@@ -1614,7 +1659,7 @@ mod tests {
                     member.name.as_str(),
                     member.kind,
                     member.is_public(),
-                    member.signature.as_deref(),
+                    member.signature.as_ref().and_then(|s| s.types.as_deref()),
                 )
             })
             .collect();

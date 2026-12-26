@@ -220,7 +220,10 @@ fn two_changed_items_sharing_a_spelling_report_only_by_full_path() {
 fn a_bare_name_running_text_claims_reports_only_as_code() {
     let repo = Repo::new();
     repo.write("src/lib.rs", "pub fn budget(n: u32) {}\n");
-    repo.write("README.md", "Mind the budget.\n\nCall `budget` first.\n");
+    repo.write(
+        "README.md",
+        "Mind the budget.\n\nCall `budget` with a `u32`.\n",
+    );
     let base = repo.commit("budget");
     repo.write("src/lib.rs", "pub fn budget(n: u64) {}\n");
     repo.commit("widen the budget");
@@ -251,7 +254,7 @@ fn a_type_respelled_to_the_same_item_reports_only_once_it_names_another() {
         "src/lib.rs",
         "extern crate alloc;\n/// Bytes of the frame.\npub fn frame() -> alloc::vec::Vec<u8> {\n    alloc::vec::Vec::new()\n}\n",
     );
-    repo.write("README.md", "Call `frame` for the bytes.\n");
+    repo.write("README.md", "Call `frame` for a `Vec` of bytes.\n");
     let base = repo.commit("alloc");
     repo.write(
         "src/lib.rs",
@@ -432,16 +435,16 @@ fn a_bare_name_in_another_crate_never_names_a_private_item() {
     repo.write("src/inner.rs", "fn refuse_cycle(key: u8) {}\n");
     repo.write(
         "src/other.rs",
-        "// Mirrors `refuse_cycle()`.\npub fn check() {}\n",
+        "// Mirrors the `key` of `refuse_cycle()`.\npub fn check() {}\n",
     );
     repo.write(
         "tests/it.rs",
-        "/// `refuse_cycle()` refuses a cycle.\nfn fixture() -> &'static str {\n    \"CREATE FUNCTION refuse_cycle() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;\"\n}\n",
+        "/// `refuse_cycle()` refuses a cycle at `key`.\nfn fixture() -> &'static str {\n    \"CREATE FUNCTION refuse_cycle() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;\"\n}\n",
     );
-    repo.write("README.md", "`refuse_cycle()` refuses a cycle.\n");
+    repo.write("README.md", "`refuse_cycle()` refuses a cycle at `key`.\n");
     let base = repo.commit("refuse cycles");
-    repo.write("src/inner.rs", "fn refuse_cycle(key: u8, hides: bool) {}\n");
-    repo.commit("hide rows");
+    repo.write("src/inner.rs", "fn refuse_cycle(key: u16) {}\n");
+    repo.commit("widen the key");
 
     assert_eq!(
         lines(&scan(&repo, &base)),
@@ -457,6 +460,116 @@ fn a_bare_name_in_another_crate_never_names_a_private_item() {
                 1
             ),
         ]
+    );
+}
+
+/// The lines of `guide`, a Markdown file, reported once the `is_known` of a crate changes from
+/// `before` to `now`.
+fn guided_function(before: &str, now: &str, guide: &str, config: &str) -> Vec<usize> {
+    let repo = Repo::new();
+    repo.write(".refquiem.toml", config);
+    repo.write("src/lib.rs", before);
+    repo.write("docs/guide.md", guide);
+    let base = repo.commit("known names");
+    repo.write("src/lib.rs", now);
+    repo.commit("change the function");
+    lines(&scan(&repo, &base))
+        .into_iter()
+        .map(|(_, _, line)| line)
+        .collect()
+}
+
+#[test]
+fn a_changed_signature_reports_only_text_speaking_of_it() {
+    let before = "pub fn is_known(name: &str) -> bool { !name.is_empty() }\n";
+    let now = "pub fn is_known(name: &str, strict: bool) -> Option<u8> { None }\n";
+    for (text, reported) in [
+        ("Drives the check in `is_known`.", false),
+        ("Drives the check in `is_known()` for a `name`.", false),
+        ("Compares as is_known(...) does.", false),
+        ("Compares as is_known(\"a\") does.", true),
+        ("`is_known` answers a `bool`.", true),
+        ("`is_known` answers `Result<bool, Error>`.", true),
+        ("`is_known` has no `strict` mode.", true),
+        ("`is_known` drives it.\n\n## Modes\n\nPass `strict`.", false),
+        ("```text\nfixture::is_known()\n```", true),
+        ("```text\nfixture::is_known\n```", false),
+    ] {
+        let found = guided_function(before, now, text, "");
+        assert_eq!(!found.is_empty(), reported, "{text}: {found:?}");
+    }
+}
+
+#[test]
+fn a_rust_comment_reports_a_changed_signature_only_where_it_speaks_of_it() {
+    let repo = Repo::new();
+    repo.write("src/lib.rs", "mod gate;\nmod known;\n");
+    repo.write("src/gate.rs", "pub(crate) fn run_gate(name: &str) {}\n");
+    repo.write(
+        "src/known.rs",
+        "/// Drives the `known(...) && listed(...)` check in `run_gate`.\n\
+         fn known(strict: bool) {}\n\
+         \n\
+         // Mirrors `run_gate`, which has no\n\
+         // `strict: bool` of its own.\n\
+         fn listed() {}\n\
+         \n\
+         /* Stands in for `crate::gate::run_gate(\"a\")`. */\n\
+         fn stand_in() {}\n",
+    );
+    let base = repo.commit("gate");
+    repo.write(
+        "src/gate.rs",
+        "pub(crate) fn run_gate(name: &str, strict: bool) {}\n",
+    );
+    repo.commit("add a strict mode");
+
+    let found: Vec<usize> = lines(&scan(&repo, &base))
+        .into_iter()
+        .map(|(_, _, line)| line)
+        .collect();
+    assert_eq!(found, [4, 8]);
+}
+
+#[test]
+fn a_parameter_named_as_its_function_leaves_the_function_named_alone_quiet() {
+    assert_eq!(
+        guided_function(
+            "pub fn is_known(name: u8) {}\n",
+            "pub fn is_known(name: u8, is_known: bool) {}\n",
+            "Ask `is_known`.\n",
+            "",
+        ),
+        [0_usize; 0]
+    );
+}
+
+#[test]
+fn a_changed_body_beside_a_changed_signature_reports_every_mention_where_bodies_are_compared() {
+    let before = "pub fn is_known(name: u8) -> bool { true }\n";
+    let now = "pub fn is_known(name: u8, strict: bool) -> bool { false }\n";
+    let config = "[changed]\ncompare = \"bodies\"\n";
+    assert_eq!(
+        guided_function(before, now, "Ask `is_known`.\n", config),
+        [1]
+    );
+}
+
+#[test]
+fn a_changed_field_sharing_the_name_of_a_resigned_method_reports_every_mention() {
+    let source = |field: &str, parameter: &str| {
+        format!(
+            "pub struct Name {{ pub is_known: {field} }}\nimpl Name {{ pub fn is_known(&self{parameter}) {{}} }}\n"
+        )
+    };
+    assert_eq!(
+        guided_function(
+            &source("bool", ""),
+            &source("u8", ", strict: bool"),
+            "Ask `Name::is_known`.\n",
+            "",
+        ),
+        [1]
     );
 }
 
@@ -913,7 +1026,7 @@ fn backends() -> (Repo, String) {
     );
     repo.write(
         "docs/guide.md",
-        "# Stores\n\nEvery store implements `Backend`.\n\n## Queries\n\nA `Backend` answers `run` with a row count.\n",
+        "# Stores\n\nEvery store implements `Backend`.\n\n## Queries\n\nA `Backend` answers `run` with a `u32` of rows.\n",
     );
     let base = repo.commit("backends");
     (repo, base)
