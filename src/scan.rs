@@ -9,7 +9,7 @@ use std::rc::Rc;
 use gix::ObjectId;
 
 use crate::cache::FileCache;
-use crate::changed::{Changed, Members, Seen, Start};
+use crate::changed::{Changed, Item, Members, Seen, Start};
 use crate::config::{self, Category, Config, Filter, load_custom};
 use crate::deps::{self, Removal, Scratch};
 use crate::git::{self, Head, Snapshot, TreeSnapshot, Trees, WorkTreeSnapshot};
@@ -169,7 +169,7 @@ struct Walked {
     /// The removed path of each group.
     ids: Vec<PathId>,
     suggestable: Vec<Suggestable>,
-    changed_mentions: HashMap<PathId, Vec<Mention>>,
+    changed_mentions: HashMap<Item, Vec<Mention>>,
     markers: Vec<Marker>,
 }
 
@@ -555,7 +555,8 @@ fn declarations(
         return Ok(());
     };
     let snapshot = TreeSnapshot::new(scan.repo, start.tree, &indexer.trees);
-    let found = positions(indexer, &snapshot, scan.workspace, ids, |source| {
+    let wanted = with_kinds(&indexer.interner, ids);
+    let found = positions(indexer, &snapshot, scan.workspace, &wanted, |source| {
         !scan.head.paths.contains(&source)
     })?;
     for (group, declared_at) in groups.iter_mut().zip(found) {
@@ -564,28 +565,38 @@ fn declarations(
     Ok(())
 }
 
+/// Each of `ids` with the kind it was first seen with.
+fn with_kinds(interner: &Interner, ids: &[PathId]) -> Vec<(PathId, ItemKind)> {
+    ids.iter().map(|&id| (id, interner.kind(id))).collect()
+}
+
 /// The changed items `found` mentions, by path, each where head declares it.
 fn changed_items(
     indexer: &mut Indexer,
     scan: &Historical<'_>,
     changed: &Changed,
-    found: HashMap<PathId, Vec<Mention>>,
+    found: HashMap<Item, Vec<Mention>>,
 ) -> Result<Vec<ChangedItem>, Error> {
-    let mut found: Vec<(PathId, Vec<Mention>)> = found.into_iter().collect();
-    found.sort_by_cached_key(|&(id, _)| display(&indexer.interner, id));
-    let ids: Vec<PathId> = found.iter().map(|&(id, _)| id).collect();
+    let mut found: Vec<(Item, Vec<Mention>)> = found.into_iter().collect();
+    found.sort_by_cached_key(|&(item, _)| (display(&indexer.interner, item.path), item.field));
+    let ids: Vec<(PathId, ItemKind)> = found
+        .iter()
+        .map(|&(item, _)| (item.path, changed.kind(&indexer.interner, item)))
+        .collect();
     let places = positions(indexer, scan.head_snapshot, scan.workspace, &ids, |_| false)?;
     let interner = &indexer.interner;
     Ok(found
         .into_iter()
         .zip(places)
-        .map(|((id, mut mentions), declared_at)| {
+        .map(|((item, mut mentions), declared_at)| {
             mentions.sort_by(|a, b| (&a.file, a.line, a.column).cmp(&(&b.file, b.line, b.column)));
             mentions.dedup_by(|a, b| (&a.file, a.line, a.column) == (&b.file, b.line, b.column));
             ChangedItem {
-                path: display(interner, id),
-                kind: interner.kind(id),
-                part: changed.parts[&id],
+                path: display(interner, item.path),
+                kind: changed.kind(interner, item),
+                part: changed
+                    .part(item)
+                    .expect("mentions are kept of changed items alone"),
                 declared_at,
                 mentions,
             }
@@ -593,28 +604,30 @@ fn changed_items(
         .collect())
 }
 
-/// Where `snapshot` declares each of `ids`, a manifest entry at its key and an item as
+/// Where `snapshot` declares each of `wanted`, a manifest entry at its key and an item as
 /// [`Indexer::locate`] places it given `gone`.
 fn positions(
     indexer: &mut Indexer,
     snapshot: &dyn Snapshot,
     workspace: &str,
-    ids: &[PathId],
+    wanted: &[(PathId, ItemKind)],
     gone: impl Fn(PathId) -> bool,
 ) -> Result<Vec<Option<Position>>, Error> {
-    let found = if ids.is_empty() {
-        HashMap::new()
+    let found = if wanted.is_empty() {
+        Vec::new()
     } else {
-        indexer.locate(snapshot, workspace, ids, gone)?
+        indexer.locate(snapshot, workspace, wanted, gone)?
     };
-    ids.iter()
-        .map(|&id| {
+    wanted
+        .iter()
+        .zip(found)
+        .map(|(&(id, _), found)| {
             if indexer.interner.kind(id).is_manifest_entry() {
                 manifest_entry_line(&indexer.interner, snapshot, id)
             } else {
-                Ok(found.get(&id).map(|(file, line)| Position {
-                    file: file.clone(),
-                    line: usize::try_from(*line).expect("lines fit in usize"),
+                Ok(found.map(|(file, line)| Position {
+                    file,
+                    line: usize::try_from(line).expect("lines fit in usize"),
                 }))
             }
         })
@@ -686,6 +699,7 @@ fn suggestions(
     }
     let ids: Vec<PathId> = suggested.iter().map(|&(_, id)| id).collect();
     // Head has every suggestion, so a re-exported one points at the item it names.
+    let ids = with_kinds(&indexer.interner, &ids);
     let found = positions(indexer, scan.head_snapshot, scan.workspace, &ids, |_| true)?;
     for ((group, _), declared_at) in suggested.into_iter().zip(found) {
         if let Some(suggestion) = &mut groups[group].suggestion {
@@ -1027,7 +1041,7 @@ fn layout(options: &Options, repo: &gix::Repository) -> Result<Layout, Error> {
 struct Found {
     mentions: HashMap<PathId, Vec<Mention>>,
     /// The mentions of changed items, by item.
-    changed_mentions: HashMap<PathId, Vec<Mention>>,
+    changed_mentions: HashMap<Item, Vec<Mention>>,
     markers: Vec<Marker>,
 }
 
@@ -1120,7 +1134,7 @@ fn find_mentions(
     filter: &Filter,
 ) -> Result<Found, Error> {
     let mut mentions: HashMap<PathId, Vec<Mention>> = HashMap::new();
-    let mut changed_mentions: HashMap<PathId, Vec<Mention>> = HashMap::new();
+    let mut changed_mentions: HashMap<Item, Vec<Mention>> = HashMap::new();
     let mut markers = Vec::new();
     for file in snapshot.files()? {
         if !target_prefix.is_empty() && file.starts_with(&format!("{target_prefix}/")) {
@@ -1202,7 +1216,7 @@ fn find_mentions(
                 && let Some(item) = matcher.changed(changed, path, is_rust, module)
                 && match changed.seen(item, module) {
                     Seen::Nothing => false,
-                    Seen::Beside(members) => sections.describe(path.start, item, members),
+                    Seen::Beside(members) => sections.describe(path.start, item.path, members),
                     Seen::Resigned(change) => sections.speak(path, change),
                     Seen::Changed => true,
                 }
@@ -2099,7 +2113,7 @@ impl<'a> Matcher<'a> {
         path: &Spelled,
         in_rust: bool,
         module: Option<&[Sym]>,
-    ) -> Option<PathId> {
+    ) -> Option<Item> {
         match &path.named {
             Named::Path => self.changed_path(changed, path, in_rust, module),
             Named::Name { word, data: false } if !word.contains('-') => {
@@ -2117,7 +2131,7 @@ impl<'a> Matcher<'a> {
         word: &str,
         context: Context,
         module: Option<&[Sym]>,
-    ) -> Option<PathId> {
+    ) -> Option<Item> {
         let sym = self.interner.find_sym(word)?;
         let claimed = self.locals.contains(&sym)
             || self.macro_idents.contains(&sym)
@@ -2130,7 +2144,7 @@ impl<'a> Matcher<'a> {
             let mut path = module.to_vec();
             path.push(sym);
             if self.alive.contains(path.as_slice()) {
-                return changed.named(&path);
+                return changed.named(&path, false);
             }
         }
         changed.named_bare(sym, module.and_then(|module| module.first().copied()))
@@ -2143,14 +2157,14 @@ impl<'a> Matcher<'a> {
         path: &Spelled,
         in_rust: bool,
         module: Option<&[Sym]>,
-    ) -> Option<PathId> {
+    ) -> Option<Item> {
         let mut readings = self.readings(path, in_rust, module);
         if path.context.kind == (Kind::CodeBlock { compiled: false }) {
             readings.retain(|reading| self.is_crate(reading[0]));
         }
         let mut found = None;
         for reading in &readings {
-            match self.live_prefix(changed, reading) {
+            match self.live_prefix(changed, reading, path.field) {
                 Live::Changed(item) if found.is_none_or(|found| found == item) => {
                     found = Some(item);
                 }
@@ -2162,8 +2176,8 @@ impl<'a> Matcher<'a> {
     }
 
     /// What the longest prefix of `path` alive in head, a dependency or the standard library
-    /// names among the items of `changed`.
-    fn live_prefix(&self, changed: &Changed, path: &[&str]) -> Live {
+    /// names among the items of `changed`, the whole path naming a field when `field`.
+    fn live_prefix(&self, changed: &Changed, path: &[&str], field: bool) -> Live {
         if self.reexports_alive(path) {
             return Live::Other;
         }
@@ -2184,7 +2198,9 @@ impl<'a> Matcher<'a> {
                 continue;
             };
             if self.alive.contains(syms.as_slice()) {
-                return changed.named(&syms).map_or(Live::Other, Live::Changed);
+                return changed
+                    .named(&syms, field && len == path.len())
+                    .map_or(Live::Other, Live::Changed);
             }
         }
         Live::Unknown
@@ -2474,7 +2490,7 @@ enum Live {
     /// An unchanged item, several items, or one outside the workspace.
     Other,
     /// That changed item alone.
-    Changed(PathId),
+    Changed(Item),
 }
 
 /// Removed and live manifest entries, by kind, name and member directory.

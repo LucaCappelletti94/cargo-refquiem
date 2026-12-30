@@ -140,6 +140,8 @@ struct Contribution {
     paths: Vec<PathId>,
     /// The line of each of `paths`, in the same order.
     lines: Vec<u32>,
+    /// The kind each of `paths` is declared with, in the same order.
+    kinds: Vec<ItemKind>,
     /// The [`Index::scopes`] entry of each of `paths`, in the same order.
     scopes: Vec<usize>,
     /// Its `mod` items, each before the ones it holds.
@@ -760,38 +762,41 @@ impl Indexer {
         }))
     }
 
-    /// The file and line where `snapshot` declares each of `wanted` that it declares in a file.
-    /// A path standing behind a re-export points at its source's declaration when `gone` says
-    /// head lacks the source, else at the `use` creating it.
+    /// The file and line where `snapshot` declares each of `wanted`, `None` for one it declares
+    /// in no file. A path declared with several kinds is placed at the wanted one. A path
+    /// standing behind a re-export points at its source's declaration when `gone` says head
+    /// lacks the source, else at the `use` creating it.
     pub(crate) fn locate(
         &mut self,
         snapshot: &dyn Snapshot,
         workspace: &str,
-        wanted: &[PathId],
+        wanted: &[(PathId, ItemKind)],
         gone: impl Fn(PathId) -> bool,
-    ) -> Result<HashMap<PathId, (String, u32)>, Error> {
+    ) -> Result<Vec<Option<(String, u32)>>, Error> {
         let mut index = Index {
             complete: true,
             ..Index::default()
         };
-        let mut found = HashMap::new();
         let Some(Roots {
             stack,
             crates,
             outside,
         }) = self.roots(snapshot, workspace, false, &mut index)?
         else {
-            return Ok(found);
+            return Ok(vec![None; wanted.len()]);
         };
         let reached = self.reach(snapshot, stack, false, &outside, &mut index)?;
         // Lines of an expansion count from its own text, so only files place a declaration.
         let mut declared: HashMap<PathId, (&str, u32)> = HashMap::new();
+        let mut by_kind: HashMap<(PathId, ItemKind), (&str, u32)> = HashMap::new();
         let mut placed_uses = Vec::new();
         for entry in reached.entries.iter().filter(|entry| entry.depth == 0) {
             let file = entry.visit.file.as_str();
             let contribution = &entry.contribution;
-            for (&id, &line) in contribution.paths.iter().zip(&contribution.lines) {
+            let lines = contribution.lines.iter().zip(&contribution.kinds);
+            for (&id, (&line, &kind)) in contribution.paths.iter().zip(lines) {
                 declared.entry(id).or_insert((file, line));
+                by_kind.entry((id, kind)).or_insert((file, line));
             }
             for (decl, &line) in contribution.uses.iter().zip(&contribution.use_lines) {
                 placed_uses.push((decl, file, line));
@@ -806,8 +811,9 @@ impl Indexer {
         );
         let (_, origins) =
             self.resolve_aliases(&mut index.paths, &mut hidden, &uses, &lends, &crates);
-        for &id in wanted {
-            let at = match declared.get(&id) {
+        let mut found = Vec::with_capacity(wanted.len());
+        for &(id, kind) in wanted {
+            let at = match by_kind.get(&(id, kind)).or_else(|| declared.get(&id)) {
                 Some(&at) => Some(at),
                 None => match origins.get(&id) {
                     Some(&source) if gone(source) && declared.contains_key(&source) => {
@@ -819,9 +825,7 @@ impl Indexer {
                     None => None,
                 },
             };
-            if let Some((file, line)) = at {
-                found.insert(id, (file.to_owned(), line));
-            }
+            found.push(at.map(|(file, line)| (file.to_owned(), line)));
         }
         Ok(found)
     }
@@ -1265,6 +1269,7 @@ impl Indexer {
             if counts(decl.is_public()) || decl.kind == ItemKind::Module {
                 out.paths.push(id);
                 out.lines.push(decl.line);
+                out.kinds.push(decl.kind);
                 let reach = if through_owner(decl.kind) {
                     Reach::Up(0)
                 } else {
@@ -1285,6 +1290,7 @@ impl Indexer {
             let id = self.interner.path(&[module[0], name], ItemKind::Macro);
             out.paths.push(id);
             out.lines.push(rules.line);
+            out.kinds.push(ItemKind::Macro);
             out.scopes.push(0);
             out.exposed.push(id);
         }
@@ -1388,6 +1394,7 @@ impl Indexer {
                     let id = self.interner.path(&base, member.kind);
                     out.paths.push(id);
                     out.lines.push(member.line);
+                    out.kinds.push(member.kind);
                     // A bare name reaches it only in its block's module, widened where the
                     // block sits apart from its type.
                     let scope = within
