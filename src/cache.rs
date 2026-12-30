@@ -12,7 +12,7 @@ use crate::HashMap;
 use crate::parse::FileItems;
 
 /// Bumped whenever [`FileItems`] or what the parser records changes.
-const SCHEMA: u32 = 31;
+const SCHEMA: u32 = 32;
 
 /// A parse outcome: the declarations, or the parser's message.
 pub(crate) type Parsed = Rc<Result<FileItems, String>>;
