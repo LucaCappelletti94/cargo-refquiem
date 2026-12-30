@@ -13,7 +13,7 @@ use crate::changed::{Changed, Item, Members, Seen, Start};
 use crate::config::{self, Category, Config, Filter, load_custom};
 use crate::deps::{self, Removal, Scratch};
 use crate::git::{self, Head, Snapshot, TreeSnapshot, Trees, WorkTreeSnapshot};
-use crate::index::{Generated, Index, Indexer};
+use crate::index::{Generated, Index, Indexer, Reexports};
 use crate::intern::{Interner, PathId, Sym};
 use crate::parse::SERDE_MARKER;
 use crate::signature::{self, Resigned};
@@ -1938,6 +1938,8 @@ struct Matcher<'a> {
     /// The sources head's re-exports stand for, by every suffix of each re-export's path, as a
     /// mention may spell it from any module.
     reexports: HashMap<Box<[Sym]>, Vec<Box<[Sym]>>>,
+    /// The outside sources lending each head type members, by every suffix of the type's path.
+    lent: HashMap<Box<[Sym]>, Vec<Box<[Sym]>>>,
 }
 
 impl<'a> Matcher<'a> {
@@ -1991,18 +1993,6 @@ impl<'a> Matcher<'a> {
                 names.extend(segments.last().copied());
             }
         }
-        let mut reexports: HashMap<Box<[Sym]>, Vec<Box<[Sym]>>> = HashMap::new();
-        for (path, sources) in &head.reexports {
-            let ends = std::iter::successors(Some(path.as_slice()), |rest| {
-                rest.get(1..).filter(|rest| !rest.is_empty())
-            });
-            for end in ends {
-                reexports
-                    .entry(Box::from(end))
-                    .or_default()
-                    .extend(sources.iter().map(|source| Box::from(source.as_slice())));
-            }
-        }
         let mut removed_suffixes: HashMap<Box<[Sym]>, Vec<PathId>> = HashMap::new();
         let mut removed_names: HashMap<Sym, Vec<PathId>> = HashMap::new();
         let mut removed_spellings: HashMap<Sym, Vec<PathId>> = HashMap::new();
@@ -2053,7 +2043,8 @@ impl<'a> Matcher<'a> {
             vocabularies: shared.vocabularies,
             entries,
             crates,
-            reexports,
+            reexports: by_suffix(&head.reexports),
+            lent: by_suffix(&head.lent),
         }
     }
 
@@ -2435,6 +2426,16 @@ impl<'a> Matcher<'a> {
             {
                 return Hit::Alive;
             }
+            if let [owner @ .., name] = syms.as_slice()
+                && kinds().all(is_associated)
+                && self.lent.get(owner).is_some_and(|sources| {
+                    sources
+                        .iter()
+                        .any(|source| self.outside_alive(source, &[*name]))
+                })
+            {
+                return Hit::Alive;
+            }
             if let Some(removed) = removed
                 && let Some(id) = self.pick(removed.iter().copied(), own)
             {
@@ -2467,13 +2468,46 @@ impl<'a> Matcher<'a> {
         };
         (1..syms.len()).any(|len| {
             self.reexports.get(&syms[..len]).is_some_and(|sources| {
-                sources.iter().any(|source| {
-                    let target: Vec<Sym> = source.iter().chain(&syms[len..]).copied().collect();
-                    self.alive.contains(target.as_slice())
-                })
+                sources
+                    .iter()
+                    .any(|source| self.outside_alive(source, &syms[len..]))
             })
         })
     }
+
+    /// Whether `rest` below `source` is alive in head, a dependency or the standard library.
+    fn outside_alive(&self, source: &[Sym], rest: &[Sym]) -> bool {
+        let target: Vec<Sym> = source.iter().chain(rest).copied().collect();
+        self.alive.contains(target.as_slice()) || {
+            let names: Vec<&str> = target.iter().map(|&sym| self.interner.name(sym)).collect();
+            let joined = names.join("::");
+            self.std.iter().any(|layer| layer.ends_a_path(&joined))
+        }
+    }
+}
+
+/// Whether an item of `kind` is one a trait may declare.
+fn is_associated(kind: ItemKind) -> bool {
+    matches!(
+        kind,
+        ItemKind::Method | ItemKind::AssociatedConst | ItemKind::AssociatedType
+    )
+}
+
+/// The sources of every path of `sources`, by every suffix of the path.
+fn by_suffix(sources: &Reexports) -> HashMap<Box<[Sym]>, Vec<Box<[Sym]>>> {
+    let mut out: HashMap<Box<[Sym]>, Vec<Box<[Sym]>>> = HashMap::new();
+    for (path, sources) in sources {
+        let ends = std::iter::successors(Some(path.as_slice()), |rest| {
+            rest.get(1..).filter(|rest| !rest.is_empty())
+        });
+        for end in ends {
+            out.entry(Box::from(end))
+                .or_default()
+                .extend(sources.iter().map(|source| Box::from(source.as_slice())));
+        }
+    }
+    out
 }
 
 /// What a reading of a path names.

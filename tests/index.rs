@@ -1620,6 +1620,114 @@ fn a_trait_item_an_impl_leaves_to_its_default_is_live_on_the_type() {
 }
 
 #[test]
+fn a_member_the_standard_library_provides_is_live() {
+    let before = "pub mod inner {\n    pub struct Count;\n    impl Count { pub fn size_hint() {} }\n}\n\
+        pub use inner::Count as Counter;\n\
+        pub struct Shown;\nimpl Shown { pub fn to_string() {} pub fn into() {} }\n\
+        pub struct From1;\nimpl From1 { pub fn into() {} pub fn try_into() {} }\n\
+        pub struct Into1;\nimpl Into1 { pub fn try_from() {} pub fn into() {} }\n\
+        pub struct Bytes;\nimpl Bytes { pub fn is_empty() {} }\n\
+        pub struct List;\nimpl List { pub fn push() {} pub fn gone() {} }\n\
+        pub struct Order;\nimpl Order { pub fn reverse() {} }\n\
+        pub trait Dup { fn clone_from(); }\n\
+        pub struct Job;\nimpl Job { pub fn into_future() {} }\n\
+        pub struct Raw;\nimpl Raw { pub fn into() {} pub fn try_into() {} }\n\
+        pub struct Wide;\nimpl Wide { pub fn try_into() {} }\n\
+        pub struct Plain;\nimpl Plain { pub fn to_string() {} }\n";
+    let after = "pub mod inner {\n    pub struct Count;\n    \
+        impl Iterator for Count { type Item = u8; fn next(&mut self) -> Option<u8> { None } }\n}\n\
+        pub use inner::Count as Counter;\n\
+        pub struct Shown;\nimpl std::fmt::Display for Shown { fn fmt() {} }\n\
+        pub struct From1;\npub struct Into1;\n\
+        impl From<From1> for Into1 { fn from(_: From1) -> Self { Into1 } }\n\
+        impl From<u8> for Into1 { fn from(_: u8) -> Self { Into1 } }\n\
+        pub struct Job;\nimpl Future for Job { type Output = (); }\n\
+        pub struct Raw;\npub struct Wide;\n\
+        impl TryFrom<Raw> for Job { type Error = (); fn try_from(_: Raw) -> Result<Self, ()> { Err(()) } }\n\
+        impl Into<Job> for Wide { fn into(self) -> Job { Job } }\n\
+        pub struct Bytes(Vec<u8>);\n\
+        impl std::ops::Deref for Bytes { type Target = Vec<u8>; fn deref(&self) -> &Vec<u8> { &self.0 } }\n\
+        pub type List = Vec<u8>;\n\
+        pub use std::cmp::Ordering as Order;\n\
+        pub trait Dup: Clone {}\n\
+        pub struct Plain;\n";
+    let mentions = "`inner::Count::size_hint`, `Counter::size_hint`, `Shown::to_string`, \
+        `From1::into`, `From1::try_into`, `Into1::try_from`, `Bytes::is_empty`, `List::push`, \
+        `Order::reverse`, `Dup::clone_from`, `Job::into_future`, `Raw::try_into` and \
+        `Wide::try_into`.\n\n\
+        `Raw::into`, `Shown::into`, `Into1::into`, `List::gone` and `Plain::to_string`.\n";
+
+    assert_eq!(
+        removed_between(before, after, mentions),
+        [
+            "fixture::Into1::into",
+            "fixture::List::gone",
+            "fixture::Plain::to_string",
+            "fixture::Raw::into",
+            "fixture::Shown::into"
+        ]
+    );
+}
+
+#[test]
+fn a_default_of_a_trait_in_another_workspace_crate_is_live_on_the_type() {
+    let repo = Repo::new();
+    repo.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"api\", \"disk\"]\nresolver = \"2\"\n",
+    );
+    for (name, dependency) in [
+        ("api", ""),
+        ("disk", "\n[dependencies]\napi = { path = \"../api\" }\n"),
+    ] {
+        repo.write(
+            &format!("{name}/Cargo.toml"),
+            &format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{dependency}"
+            ),
+        );
+    }
+    repo.write(
+        "api/src/lib.rs",
+        "pub trait Store {\n    fn flush(&self) {}\n}\n",
+    );
+    let disk = |body| {
+        format!(
+            "use api::Store;\npub struct Disk;\nimpl Store for Disk {{ {body} }}\npub struct Tape;\n"
+        )
+    };
+    repo.write(
+        "disk/src/lib.rs",
+        &format!(
+            "{}impl Store for Tape {{ fn flush(&self) {{}} }}\n",
+            disk("fn flush(&self) {}")
+        ),
+    );
+    repo.commit("overrides");
+    repo.write("disk/src/lib.rs", &disk(""));
+    repo.write("README.md", "`Disk::flush` and `Tape::flush`\n");
+    repo.commit("leave it to the default");
+
+    assert_eq!(removed(&run(&repo)), ["disk::Tape::flush"]);
+}
+
+#[test]
+fn a_removed_field_is_reported_beside_the_method_an_outside_trait_provides() {
+    let field = |field| {
+        format!("pub struct Cursor {{ {field} }}\nimpl Iterator for Cursor {{ type Item = u8; }}\n")
+    };
+
+    assert_eq!(
+        removed_between(
+            &field("pub size_hint: u8"),
+            &field(""),
+            "The field `Cursor::size_hint`.\n"
+        ),
+        ["fixture::Cursor::size_hint"]
+    );
+}
+
+#[test]
 fn members_reached_through_a_trait_impl_or_a_supertrait_are_live() {
     let repo = Repo::new();
     repo.write(
