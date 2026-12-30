@@ -3,7 +3,7 @@
 mod common;
 
 use common::Repo;
-use refquiem::{ChangedPart, Range};
+use refquiem::{ChangedPart, ItemKind, Range};
 
 /// The scan of `base..HEAD` against the head commit.
 fn scan(repo: &Repo, base: &str) -> refquiem::Report {
@@ -561,19 +561,114 @@ fn a_changed_body_beside_a_changed_signature_reports_every_mention_where_bodies_
 }
 
 #[test]
-fn a_changed_field_sharing_the_name_of_a_resigned_method_reports_every_mention() {
+fn a_changed_field_leaves_the_resigned_method_of_its_name_reported_only_where_text_speaks_of_it() {
     let source = |field: &str, parameter: &str| {
         format!(
             "pub struct Name {{ pub is_known: {field} }}\nimpl Name {{ pub fn is_known(&self{parameter}) {{}} }}\n"
         )
     };
-    assert_eq!(
-        guided_function(
+    for (text, reported) in [
+        ("Ask `Name::is_known`.\n", vec![]),
+        (
+            "Ask `Name::is_known`, which has no `strict` mode.\n",
+            vec![1],
+        ),
+    ] {
+        let found = guided_function(
             &source("bool", ""),
             &source("u8", ", strict: bool"),
-            "Ask `Name::is_known`.\n",
+            text,
             "",
+        );
+        assert_eq!(found, reported, "{text}");
+    }
+}
+
+/// `(line, kind, line declaring it)` for each mention in `src/parser.rs`, whose lines link
+/// `Schema::sql` as rustdoc resolves it, as a field and by the page of the field, after
+/// `src/lib.rs` goes from `before` to `now`.
+fn schema_links(before: &str, now: &str) -> Vec<(usize, ItemKind, usize)> {
+    let repo = Repo::new();
+    let lib = |items: &str| format!("{items}pub mod parser;\n");
+    repo.write("src/lib.rs", &lib(before));
+    repo.write(
+        "src/parser.rs",
+        "use crate::Schema;\n\
+         /// Parses the text, [`Schema::sql`].\n\
+         pub fn plain() {}\n\
+         /// Parses the text, [`field@Schema::sql`].\n\
+         pub fn prefixed() {}\n\
+         /// Parses the [text](../struct.Schema.html#structfield.sql).\n\
+         pub fn page() {}\n",
+    );
+    let base = repo.commit("schema");
+    repo.write("src/lib.rs", &lib(now));
+    repo.commit("change the schema");
+    let mut found: Vec<_> = scan(&repo, &base)
+        .changed
+        .iter()
+        .flat_map(|item| {
+            let declared = item.declared_at.as_ref().unwrap().line;
+            item.mentions
+                .iter()
+                .map(move |mention| (mention.line, item.kind, declared))
+        })
+        .collect();
+    found.sort_by_key(|&(line, ..)| line);
+    found
+}
+
+#[test]
+fn a_path_a_field_shares_names_the_method_or_constant_and_a_field_link_the_field() {
+    let field = |ty: &str| format!("pub struct Schema {{ sql: {ty} }}\n");
+    let method =
+        |ty: &str| format!("impl Schema {{ pub fn sql(&self) -> Option<{ty}> {{ None }} }}\n");
+    let constant = |value: u8| format!("impl Schema {{ pub const sql: u8 = {value}; }}\n");
+    let of_field = [(4, ItemKind::Field, 1), (6, ItemKind::Field, 1)];
+
+    let both = |ty: &str, other: &str| format!("{}{other}", field(ty));
+    assert_eq!(
+        schema_links(&both("u8", &method("u8")), &both("u16", &method("u8"))),
+        of_field,
+        "only the field changed"
+    );
+    assert_eq!(
+        schema_links(&both("u8", &constant(1)), &both("u16", &constant(1))),
+        of_field,
+        "only the field beside a constant changed"
+    );
+    assert_eq!(
+        schema_links(&both("u8", &constant(1)), &both("u8", &constant(2))),
+        [(2, ItemKind::AssociatedConst, 2)],
+        "only the constant changed"
+    );
+    assert_eq!(
+        schema_links(&both("u8", &constant(1)), &both("u16", &constant(2))),
+        [(2, ItemKind::AssociatedConst, 2), of_field[0], of_field[1]],
+        "both changed"
+    );
+    assert_eq!(
+        schema_links(&field("u8"), &field("u16")),
+        [(2, ItemKind::Field, 1), of_field[0], of_field[1]],
+        "no item shares the path"
+    );
+    assert_eq!(
+        schema_links(
+            &both("u8", &method("u8")),
+            &format!("pub struct Schema {{}}\n{}", method("u8"))
         ),
+        [],
+        "the field is gone and the method stays"
+    );
+}
+
+#[test]
+fn a_changed_variant_sharing_the_name_of_a_method_is_still_reported() {
+    let source = |payload: &str| {
+        format!("pub enum Name {{ Known({payload}) }}\nimpl Name {{ pub fn Known() {{}} }}\n")
+    };
+    assert_eq!(
+        guided_function(&source("u8"), &source("u16"), "Ask `Name::Known`.\n", ""),
         [1]
     );
 }

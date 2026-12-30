@@ -115,6 +115,17 @@ impl Definition {
         }
     }
 
+    /// The definition of the method or associated constant merged with a named field of its
+    /// path, `None` where the path declares only one of the two.
+    pub(crate) fn beside_field(self) -> Option<Self> {
+        let shape = self.shape.wrapping_sub(self.member?.shape);
+        (shape != 0).then_some(Self {
+            shape,
+            member: None,
+            ..self
+        })
+    }
+
     /// The definition of a variant or named field saying `self` at `place`, reaching `reach`.
     fn member(self, place: u32, reach: Reach) -> Self {
         Self {

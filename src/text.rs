@@ -50,6 +50,9 @@ pub(crate) struct Spelled {
     pub(crate) segments: Vec<String>,
     /// Whether the path starts with `::`.
     pub(crate) leading_colon: bool,
+    /// Whether a link names a field by its `field@` prefix or `#structfield.` anchor, as one
+    /// must where a method shares the path.
+    pub(crate) field: bool,
     /// For a rustdoc page link, where its item starts and which release it documents.
     pub(crate) url: Option<PageUrl>,
     pub(crate) context: Context,
@@ -73,6 +76,7 @@ impl Spelled {
             named,
             segments: Vec::new(),
             leading_colon: false,
+            field: false,
             url: None,
             context,
         }
@@ -1940,13 +1944,14 @@ fn link_path(dest: &str, at: usize, context: Context) -> Option<Spelled> {
             named: Named::Path,
             segments,
             leading_colon: false,
+            field: dest.contains("#structfield."),
             url: Some(url),
             context,
         });
     }
-    let unprefixed = match dest.split_once('@') {
-        Some((kind, rest)) if kind.bytes().all(|b| b.is_ascii_lowercase()) => rest,
-        _ => dest,
+    let (kind, unprefixed) = match dest.split_once('@') {
+        Some((kind, rest)) if kind.bytes().all(|b| b.is_ascii_lowercase()) => (kind, rest),
+        _ => ("", dest),
     };
     let bare = unprefixed
         .trim_end_matches("()")
@@ -1964,6 +1969,7 @@ fn link_path(dest: &str, at: usize, context: Context) -> Option<Spelled> {
     Some(Spelled {
         start: at,
         end,
+        field: kind == "field",
         ..path
     })
 }
@@ -2070,6 +2076,7 @@ pub(crate) fn paths(text: &str, base: usize, context: Context) -> Vec<Spelled> {
                     named: Named::Path,
                     segments,
                     leading_colon,
+                    field: false,
                     url: None,
                     context,
                 });

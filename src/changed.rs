@@ -15,11 +15,30 @@ pub(crate) struct Start {
     pub(crate) signatures: HashMap<PathId, Rc<Signature>>,
 }
 
+/// An item head declares, told apart from the one sharing its path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct Item {
+    pub(crate) path: PathId,
+    /// Whether it is the field of a path that a method or associated constant shares.
+    pub(crate) field: bool,
+}
+
+/// A path head declares both a field and a method or associated constant at.
+struct Shared {
+    /// The kind of the item beside the field.
+    kind: ItemKind,
+    /// Whether the range changed the field.
+    field_changed: bool,
+}
+
 /// The items head declares differently from the range's starting revision.
 #[derive(Default)]
 pub(crate) struct Changed {
-    /// What changed in each changed item.
-    pub(crate) parts: HashMap<PathId, ChangedPart>,
+    /// What changed in each changed item, a path a field shares standing for the other item, as
+    /// rustdoc resolves it.
+    parts: HashMap<PathId, ChangedPart>,
+    /// The shared paths at which the range changed an item.
+    shared: HashMap<PathId, Shared>,
     /// The changed enums, structs and traits whose shape the range changed only in their
     /// members, which text sees as far as it sees the members.
     framed: HashMap<PathId, Framed>,
@@ -148,21 +167,49 @@ impl Changed {
         start: &Start,
         compare: ChangedPart,
     ) -> Self {
-        let parts: HashMap<PathId, ChangedPart> = head
-            .definitions
-            .iter()
-            .filter_map(|(&id, &after)| {
-                let before = *start.definitions.get(&id)?;
-                Some((id, changed(before, after, compare)?))
-            })
-            .collect();
+        let mut parts: HashMap<PathId, ChangedPart> = HashMap::new();
+        let mut shared: HashMap<PathId, Shared> = HashMap::new();
+        for (&id, &after) in &head.definitions {
+            let Some(&before) = start.definitions.get(&id) else {
+                continue;
+            };
+            if before == after {
+                continue;
+            }
+            let now = named(interner, id, after);
+            let part = changed(named(interner, id, before), now, compare);
+            if let Some(part) = part {
+                parts.insert(id, part);
+            }
+            if now.member == after.member {
+                continue;
+            }
+            let field_changed = before
+                .member
+                .zip(after.member)
+                .is_some_and(|(then, now)| then.shape != now.shape);
+            if part.is_some() || field_changed {
+                let kind = if head.signatures.contains_key(&id) {
+                    ItemKind::Method
+                } else {
+                    ItemKind::AssociatedConst
+                };
+                shared.insert(
+                    id,
+                    Shared {
+                        kind,
+                        field_changed,
+                    },
+                );
+            }
+        }
         let framed = framed(interner, &head.definitions, &start.definitions, &parts);
         let resigned = resigned(interner, head, start, &parts, compare);
         let mut by_suffix: HashMap<Box<[Sym]>, Option<PathId>> = HashMap::new();
         let mut by_name: HashMap<Sym, Vec<Carrier>> = HashMap::new();
         for &id in &head.paths {
             let item = head.origin(id);
-            if !parts.contains_key(&item) {
+            if !parts.contains_key(&item) && !shared.contains_key(&item) {
                 continue;
             }
             let segments = interner.segments(id);
@@ -180,7 +227,7 @@ impl Changed {
                 by_name.entry(name).or_default();
             }
         }
-        if !parts.is_empty() {
+        if !by_name.is_empty() {
             let named = head
                 .paths
                 .iter()
@@ -214,6 +261,7 @@ impl Changed {
         }
         Self {
             parts,
+            shared,
             framed,
             resigned,
             by_suffix,
@@ -221,15 +269,41 @@ impl Changed {
         }
     }
 
-    /// The changed item `suffix` names, when it ends paths standing for that item alone.
-    pub(crate) fn named(&self, suffix: &[Sym]) -> Option<PathId> {
-        self.by_suffix.get(suffix).copied().flatten()
+    /// The changed item `suffix` names, when it ends paths standing for that item alone, or for
+    /// it and the item sharing its path. Of those two it names the field only when `field`.
+    pub(crate) fn named(&self, suffix: &[Sym], field: bool) -> Option<Item> {
+        let path = self.by_suffix.get(suffix).copied().flatten()?;
+        let item = Item {
+            path,
+            field: field && self.shared.contains_key(&path),
+        };
+        self.part(item).map(|_| item)
+    }
+
+    /// What changed in `item`, `None` when nothing did.
+    pub(crate) fn part(&self, item: Item) -> Option<ChangedPart> {
+        if item.field {
+            self.shared[&item.path]
+                .field_changed
+                .then_some(ChangedPart::Shape)
+        } else {
+            self.parts.get(&item.path).copied()
+        }
+    }
+
+    /// The kind of `item`.
+    pub(crate) fn kind(&self, interner: &Interner, item: Item) -> ItemKind {
+        match self.shared.get(&item.path) {
+            Some(_) if item.field => ItemKind::Field,
+            Some(shared) => shared.kind,
+            None => interner.kind(item.path),
+        }
     }
 
     /// The changed item the bare `name` names, read in crate `own` or outside every crate. Text
     /// in a crate reads only items public or of that crate, and text outside every crate reads
     /// the only item carrying the name, else only public ones.
-    pub(crate) fn named_bare(&self, name: Sym, own: Option<Sym>) -> Option<PathId> {
+    pub(crate) fn named_bare(&self, name: Sym, own: Option<Sym>) -> Option<Item> {
         let carriers = self.by_name.get(&name)?;
         let item = if let ([only], None) = (carriers.as_slice(), own) {
             only.item
@@ -242,7 +316,10 @@ impl Changed {
             };
             carrier.item
         };
-        self.parts.contains_key(&item).then_some(item)
+        self.parts.contains_key(&item).then_some(Item {
+            path: item,
+            field: false,
+        })
     }
 
     /// What text in `module`, `None` outside every module, sees of the change to `item`.
@@ -251,11 +328,14 @@ impl Changed {
     /// never counts, being reported where text names it. Text outside every module, such as
     /// Markdown, may describe members no `pub` reaches, so a change to them counts only where
     /// it names one.
-    pub(crate) fn seen<'c>(&'c self, item: PathId, module: Option<&'c [Sym]>) -> Seen<'c> {
-        if let Some(resigned) = self.resigned.get(&item) {
+    pub(crate) fn seen<'c>(&'c self, item: Item, module: Option<&'c [Sym]>) -> Seen<'c> {
+        if item.field {
+            return Seen::Changed;
+        }
+        if let Some(resigned) = self.resigned.get(&item.path) {
             return Seen::Resigned(resigned);
         }
-        let Some(framed) = self.framed.get(&item) else {
+        let Some(framed) = self.framed.get(&item.path) else {
             return Seen::Changed;
         };
         let mut beside = false;
@@ -300,6 +380,20 @@ impl Changed {
     }
 }
 
+/// The part of `definition` belonging to the item the path `id` names. rustdoc resolves a path
+/// shared with a field to the method or associated constant, and calls one shared with a variant
+/// ambiguous, so the latter keeps both.
+fn named(interner: &Interner, id: PathId, definition: Definition) -> Definition {
+    let in_enum = interner
+        .parent(id)
+        .is_some_and(|owner| interner.kind(owner) == ItemKind::Enum);
+    if in_enum {
+        definition
+    } else {
+        definition.beside_field().unwrap_or(definition)
+    }
+}
+
 /// The part of a definition that differs between `before` and `after`, the shape first,
 /// looking no further than `compare`.
 fn changed(before: Definition, after: Definition, compare: ChangedPart) -> Option<ChangedPart> {
@@ -327,8 +421,9 @@ fn resigned(
     parts
         .iter()
         .filter_map(|(&id, &part)| {
-            let (before, after) = (start.definitions[&id], head.definitions[&id]);
-            // A field sharing the path of a method may be what changed.
+            let before = named(interner, id, start.definitions[&id]);
+            let after = named(interner, id, head.definitions[&id]);
+            // A variant sharing the path of a method may be what changed.
             let shared = before.member.is_some() || after.member.is_some();
             let bodies = compare >= ChangedPart::Body && before.body != after.body;
             if part != ChangedPart::Shape || shared || bodies {
@@ -339,7 +434,9 @@ fn resigned(
                 .get(&id)?
                 .changed(head.signatures.get(&id)?)?;
             let segments = interner.segments(id);
-            let spelled = 1 + usize::from(interner.kind(id) == ItemKind::Method);
+            // A path a field shares may carry the field's kind.
+            let method = matches!(interner.kind(id), ItemKind::Method | ItemKind::Field);
+            let spelled = 1 + usize::from(method);
             for &own in segments.iter().rev().take(spelled) {
                 resigned.words.remove(interner.name(own));
             }
