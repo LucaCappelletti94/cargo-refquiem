@@ -61,6 +61,9 @@ pub(crate) struct Index {
     pub(crate) unexpanded: HashSet<Sym>,
     /// Every re-export with the source it stands for.
     pub(crate) reexports: Reexports,
+    /// At head, the traits, `Deref` targets and supertraits outside a type's crate that lend it
+    /// their members, as written, by every path standing for the type.
+    pub(crate) lent: Reexports,
 }
 
 /// The members a derive or attribute macro may generate on the type applying it.
@@ -158,6 +161,8 @@ struct Contribution {
     calls: Vec<Call>,
     macro_rules: Vec<Rules>,
     lends: Vec<LendDecl>,
+    /// The standard traits blanket impls of the standard library give the file's types.
+    blanket: Vec<LendDecl>,
     traits: Vec<Implemented>,
     declared_traits: Vec<(PathId, bool)>,
     locals: Vec<Sym>,
@@ -693,6 +698,7 @@ impl Indexer {
             for (alias, generated) in aliased {
                 index.applied.entry(alias).or_insert(generated);
             }
+            index.lent = self.outside_lends(&reached, &index);
             index.written_by_hand = written_by_hand(&reached);
         }
         Ok(index)
@@ -1309,16 +1315,8 @@ impl Indexer {
         }
         out.calls = self.calls(&module, items, &imports);
         out.macro_rules = self.rules(&module, items);
-        out.lends = items
-            .lends
-            .iter()
-            .map(|d| {
-                let within = self.within(&module, &d.module);
-                let owner = imported(&imports, &within, self.syms(&d.owner));
-                let source = imported(&imports, &within, self.syms(&d.source));
-                (within, owner, source)
-            })
-            .collect();
+        out.lends = self.lends(&module, &imports, &items.lends);
+        out.blanket = self.lends(&module, &imports, &items.blanket);
         out.locals = self.syms(&items.locals);
         out.quoted = self.syms(&items.quoted);
         out.applied = items
@@ -1572,6 +1570,24 @@ impl Indexer {
         names.iter().map(|name| self.interner.sym(name)).collect()
     }
 
+    /// `lends` of a file read as `module` with its `imports`.
+    fn lends(
+        &mut self,
+        module: &[Sym],
+        imports: &[Import],
+        lends: &[parse::Lend],
+    ) -> Vec<LendDecl> {
+        lends
+            .iter()
+            .map(|lend| {
+                let within = self.within(module, &lend.module);
+                let owner = imported(imports, &within, self.syms(&lend.owner));
+                let source = imported(imports, &within, self.syms(&lend.source));
+                (within, owner, source)
+            })
+            .collect()
+    }
+
     fn within(&mut self, module: &[Sym], inline: &[String]) -> Vec<Sym> {
         let mut path = module.to_vec();
         path.extend(inline.iter().map(|s| self.interner.sym(s)));
@@ -1819,7 +1835,19 @@ impl Indexer {
                 (Some(_), Some(_)) => {}
             }
         }
-        while !reexports.is_empty() {
+        self.stand_for_aliases(&mut reexports, origins, &globs);
+        reexports
+    }
+
+    /// Gives every alias and copy among `origins`, and every module of `globs`, the sources of
+    /// what it stands for.
+    fn stand_for_aliases(
+        &self,
+        sources: &mut Reexports,
+        origins: &HashMap<PathId, PathId>,
+        globs: &[(&[Sym], PathId)],
+    ) {
+        while !sources.is_empty() {
             let interner = &self.interner;
             let links = origins
                 .iter()
@@ -1827,13 +1855,35 @@ impl Indexer {
                 .chain(globs.iter().copied());
             let mut grew = false;
             for (alias, origin) in links {
-                grew |= stand_for_reexport(&mut reexports, alias, interner.segments(origin));
+                grew |= stand_for_reexport(sources, alias, interner.segments(origin));
             }
             if !grew {
                 break;
             }
         }
-        reexports
+    }
+
+    /// The lends of `reached` whose source no copy below the owner covers, being outside the
+    /// owner's crate, with every alias of each owner.
+    fn outside_lends(&self, reached: &Reached, index: &Index) -> Reexports {
+        let mut lent = Reexports::new();
+        for (module, owner, source) in reached
+            .contributions()
+            .flat_map(|c| c.lends.iter().chain(&c.blanket))
+        {
+            let declared = self
+                .resolve(module, source, module[0])
+                .and_then(|source| self.interner.find_path(&source))
+                .is_some_and(|id| index.paths.contains(&id));
+            if !declared && let Some(owner) = self.resolve(module, owner, module[0]) {
+                let sources = lent.entry(owner).or_default();
+                if !sources.contains(source) {
+                    sources.push(source.clone());
+                }
+            }
+        }
+        self.stand_for_aliases(&mut lent, &index.origins, &[]);
+        lent
     }
 
     /// Copies below each lend's owner the members its source has, once both are among `paths`.

@@ -37,6 +37,9 @@ pub(crate) struct FileItems {
     /// Members one path lends another: a `Deref` target its dereferencing type, a trait its
     /// subtraits and the types implementing it.
     pub(crate) lends: Vec<Lend>,
+    /// The standard traits a type implements through a blanket impl of the standard library, as
+    /// `ToString` through `Display`.
+    pub(crate) blanket: Vec<Lend>,
     /// The names no path reaches, deduplicated: the parameter names of every function, method
     /// and trait method, the type and const parameter names of every generic item, and every
     /// item a function body declares.
@@ -72,6 +75,7 @@ impl FileItems {
             .iter_mut()
             .for_each(|r| nest(&mut r.module));
         self.lends.iter_mut().for_each(|l| nest(&mut l.module));
+        self.blanket.iter_mut().for_each(|l| nest(&mut l.module));
         self.applied.iter_mut().for_each(|a| nest(&mut a.path));
         self.items.iter_mut().for_each(|d| d.depth += prefix.len());
     }
@@ -947,6 +951,11 @@ impl Collector<'_> {
         if let Some(trait_path) = &trait_path {
             self.lend_through_impl(&segments, trait_path, &item.items);
         }
+        if let Some((path, _)) = &item.trait_
+            && let Some(implemented) = path.segments.last()
+        {
+            self.blanket_impls(&segments, implemented);
+        }
         // A trait's items are as visible as the trait.
         let definer = self.definer();
         let items = item
@@ -1023,6 +1032,41 @@ impl Collector<'_> {
                 owner: owner.to_vec(),
                 source,
             }));
+        }
+    }
+
+    /// Records the traits the standard library implements for `owner`, and for the type a
+    /// conversion starts from, because `owner` implements the trait `implemented` names.
+    fn blanket_impls(&mut self, owner: &[String], implemented: &syn::PathSegment) {
+        let name = implemented.ident.to_string();
+        let (for_owner, for_argument): (&[&str], &[&str]) = match name.as_str() {
+            "Clone" => (&["ToOwned"], &[]),
+            "Display" => (&["ToString"], &[]),
+            "From" => (&["TryFrom"], &["Into", "TryInto"]),
+            "Future" => (&["IntoFuture"], &[]),
+            "Into" => (&["TryInto"], &["TryFrom"]),
+            "Iterator" => (&["IntoIterator"], &[]),
+            "TryFrom" => (&[], &["TryInto"]),
+            _ => return,
+        };
+        let argument = if let syn::PathArguments::AngleBracketed(arguments) = &implemented.arguments
+            && let Some(syn::GenericArgument::Type(ty)) = arguments.args.first()
+        {
+            type_path(ty)
+        } else {
+            None
+        };
+        let granted = for_owner.iter().map(|name| (owner, name)).chain(
+            argument
+                .iter()
+                .flat_map(|argument| for_argument.iter().map(|name| (argument.as_slice(), name))),
+        );
+        for (owner, name) in granted {
+            self.out.blanket.push(Lend {
+                module: self.module.clone(),
+                owner: owner.to_vec(),
+                source: vec![(*name).to_owned()],
+            });
         }
     }
 
