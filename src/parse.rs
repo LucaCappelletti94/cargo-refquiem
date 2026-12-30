@@ -34,8 +34,8 @@ pub(crate) struct FileItems {
     pub(crate) invocations: Vec<Invocation>,
     /// `macro_rules!` definitions.
     pub(crate) macro_rules: Vec<MacroRules>,
-    /// Members one path lends another: a `Deref` target its dereferencing type, a supertrait
-    /// its subtrait.
+    /// Members one path lends another: a `Deref` target its dereferencing type, a trait its
+    /// subtraits and the types implementing it.
     pub(crate) lends: Vec<Lend>,
     /// The names no path reaches, deduplicated: the parameter names of every function, method
     /// and trait method, the type and const parameter names of every generic item, and every
@@ -222,7 +222,8 @@ pub(crate) struct MacroRules {
 }
 
 /// A path whose members another path reaches, by auto-deref through an
-/// `impl Deref for Owner { type Target = Source; }` or as the supertrait in `trait Owner: Source`.
+/// `impl Deref for Owner { type Target = Source; }`, as the supertrait in `trait Owner: Source`
+/// or as the trait in `impl Source for Owner`, whose defaults the impl may leave out.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Lend {
     pub(crate) module: Vec<String>,
@@ -942,22 +943,9 @@ impl Collector<'_> {
             return;
         };
         let of_trait = item.trait_.is_some();
-        if let Some((trait_path, _)) = &item.trait_ {
-            let is_deref = trait_path
-                .segments
-                .last()
-                .is_some_and(|s| s.ident == "Deref");
-            let target = item.items.iter().find_map(|impl_item| match impl_item {
-                ImplItem::Type(t) if t.ident == "Target" => type_path(&t.ty),
-                _ => None,
-            });
-            if is_deref && let Some(target) = target {
-                self.out.lends.push(Lend {
-                    module: self.module.clone(),
-                    owner: segments.clone(),
-                    source: target,
-                });
-            }
+        let trait_path = item.trait_.as_ref().map(|(path, _)| path_segments(path));
+        if let Some(trait_path) = &trait_path {
+            self.lend_through_impl(&segments, trait_path, &item.items);
         }
         // A trait's items are as visible as the trait.
         let definer = self.definer();
@@ -1015,10 +1003,27 @@ impl Collector<'_> {
         self.out.impls.push(Impl {
             module: self.module.clone(),
             self_ty: segments,
-            trait_path: item.trait_.as_ref().map(|(path, _)| path_segments(path)),
+            trait_path,
             items,
             literals: string_literals(item),
         });
+    }
+
+    /// Lends `owner` the members of the trait `trait_path` it implements and, when that is
+    /// `Deref`, those of the `Target` among the impl's `items`.
+    fn lend_through_impl(&mut self, owner: &[String], trait_path: &[String], items: &[ImplItem]) {
+        let target = items.iter().find_map(|item| match item {
+            ImplItem::Type(t) if t.ident == "Target" => type_path(&t.ty),
+            _ => None,
+        });
+        let is_deref = trait_path.last().is_some_and(|name| name == "Deref");
+        for source in [Some(trait_path.to_vec()), target.filter(|_| is_deref)] {
+            self.out.lends.extend(source.map(|source| Lend {
+                module: self.module.clone(),
+                owner: owner.to_vec(),
+                source,
+            }));
+        }
     }
 
     /// A type alias declares its name and, for a plain path target, aliases the target's

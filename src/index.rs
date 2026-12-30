@@ -1702,7 +1702,7 @@ impl Indexer {
     }
 
     /// Adds re-export paths and, for sources inside the workspace, everything below them, then
-    /// the members a `Deref` target or a supertrait lends. Paths only a non-`pub` re-export or a
+    /// the members a `Deref` target or a trait lends. Paths only a non-`pub` re-export or a
     /// copy of a hidden path creates join `hidden`. Returns every re-export with its source.
     fn resolve_aliases(
         &mut self,

@@ -1452,13 +1452,13 @@ fn an_item_mentioned_under_a_gone_self_name_copy_is_found_by_its_plain_spelling(
 fn a_glob_copies_the_members_a_type_gains_before_a_glob_declares_the_type() {
     let lib = |item| {
         format!(
-            "pub trait Named {{ fn name(); }}\nimpl Named for Gadget {{ {item} }}\npub mod other {{ pub struct Gadget; }}\npub use other::*;\npub mod g {{ pub use super::*; }}\n"
+            "impl Gadget {{ {item} }}\npub mod other {{ pub struct Gadget; }}\npub use other::*;\npub mod g {{ pub use super::*; }}\n"
         )
     };
 
     assert_eq!(
         removed_between(
-            &lib("fn name() {}"),
+            &lib("pub fn name() {}"),
             &lib(""),
             "`fixture::g::Gadget::name`.\n"
         ),
@@ -1583,6 +1583,40 @@ fn a_dependency_glob_reexport_of_another_crate_keeps_its_items_alive() {
     repo.commit("drop Gadget");
 
     assert_eq!(removed(&run(&repo)), Vec::<String>::new());
+}
+
+#[test]
+fn a_trait_item_an_impl_leaves_to_its_default_is_live_on_the_type() {
+    let repo = Repo::new();
+    let source = |overrides: &str, dropped: &str, fallback: &str| {
+        format!(
+            "pub mod api {{\n    pub trait Store {{\n        const LIMIT: u8 = 1;\n        \
+             fn flush(&self) {{}}\n        {fallback}\n    }}\n}}\n\
+             mod inner {{\n    use crate::api::Store as Backend;\n    pub struct Disk;\n    \
+             impl Backend for Disk {{ {overrides} }}\n    pub struct Tape;\n    {dropped}\n}}\n\
+             pub use inner::{{Disk, Tape}};\n"
+        )
+    };
+    repo.write(
+        "src/lib.rs",
+        &source(
+            "const LIMIT: u8 = 2; fn flush(&self) {}",
+            "impl Backend for Tape { fn flush(&self) {} }",
+            "fn sync(&self) {}",
+        ),
+    );
+    repo.commit("overrides");
+    repo.write("src/lib.rs", &source("", "", ""));
+    repo.write(
+        "README.md",
+        "`fixture::Disk::flush`, `Disk::LIMIT`, `fixture::Tape::flush` and `fixture::Disk::sync`\n",
+    );
+    repo.commit("leave them to the defaults");
+
+    assert_eq!(
+        removed(&run(&repo)),
+        ["fixture::Disk::sync", "fixture::Tape::flush"]
+    );
 }
 
 #[test]
