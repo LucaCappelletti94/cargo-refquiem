@@ -375,7 +375,12 @@ pub(crate) struct Library {
     pub(crate) unexpanded: HashSet<Sym>,
     /// The crates those invocations name their macros from, as written or imported.
     pub(crate) macro_crates: HashSet<Sym>,
+    /// Its procedural macros by name.
+    pub(crate) proc_macros: ProcMacros,
 }
+
+/// What each procedural macro may generate on the type applying it, by the macro's name.
+pub(crate) type ProcMacros = HashMap<Sym, Vec<Rc<Generated>>>;
 
 impl Library {
     /// The first segments of the library's `pub use` sources, among them the crates it
@@ -410,13 +415,9 @@ fn macro_idents(interner: &mut Interner, reached: &Reached) -> HashMap<PathId, H
     alive
 }
 
-/// The names the `quote!` invocations of `reached` declare, and what the workspace procedural
-/// macros and standard derives each type applies may generate. A procedural macro may generate
-/// any name its crate quotes.
-fn generated(
-    interner: &mut Interner,
-    reached: &Reached,
-) -> (HashSet<Sym>, HashMap<PathId, Vec<Rc<Generated>>>) {
+/// The names the `quote!` invocations of `reached` declare, and the procedural macros it
+/// defines. A procedural macro may generate any name its crate quotes.
+fn proc_macros(interner: &Interner, reached: &Reached) -> (HashSet<Sym>, ProcMacros) {
     let mut quoted: HashMap<Sym, HashSet<Sym>> = HashMap::new();
     let mut defined: HashMap<Sym, Vec<Sym>> = HashMap::new();
     for entry in &reached.entries {
@@ -441,13 +442,30 @@ fn generated(
             (krate, Rc::new(generated))
         })
         .collect();
-    let mut macros: HashMap<Sym, Vec<Rc<Generated>>> = defined
+    let macros = defined
         .into_iter()
         .map(|(name, defining)| {
             let generated = defining.iter().map(|krate| Rc::clone(&crates[krate]));
             (name, generated.collect())
         })
         .collect();
+    (names, macros)
+}
+
+/// The names the `quote!` invocations of `reached` declare, and what the procedural macros of
+/// the workspace and its `dependencies` and the standard derives each type applies may generate.
+fn generated(
+    interner: &mut Interner,
+    reached: &Reached,
+    dependencies: &ProcMacros,
+) -> (HashSet<Sym>, HashMap<PathId, Vec<Rc<Generated>>>) {
+    let (names, mut macros) = proc_macros(interner, reached);
+    for (&name, generated) in dependencies {
+        macros
+            .entry(name)
+            .or_default()
+            .extend(generated.iter().cloned());
+    }
     for (name, methods) in stdlib::DERIVED_METHODS {
         let generated = Generated {
             names: methods.iter().map(|method| interner.sym(method)).collect(),
@@ -500,6 +518,8 @@ pub(crate) struct Indexer {
     /// The `#[macro_export]` macros of indexed dependencies by name, expanded wherever the
     /// indexed crate defines no macro of that name.
     dependency_macros: HashMap<Sym, Rc<Vec<Definition>>>,
+    /// The procedural macros of head's dependencies.
+    pub(crate) dependency_proc_macros: ProcMacros,
     /// The item-position macros head invokes without expanding them, by name, which workspace
     /// history leaves unexpanded too, as anything they produced there head may still produce.
     head_unexpanded: HashSet<Sym>,
@@ -548,6 +568,7 @@ impl Indexer {
             expansions: HashMap::new(),
             expander: expand::Expander::default(),
             dependency_macros: HashMap::new(),
+            dependency_proc_macros: ProcMacros::default(),
             head_unexpanded: HashSet::new(),
             members: BTreeMap::new(),
             crates: HashSet::new(),
@@ -689,7 +710,8 @@ impl Indexer {
                 .contributions()
                 .flat_map(|c| c.locals.iter().copied())
                 .collect();
-            (index.quoted, index.applied) = generated(&mut self.interner, &reached);
+            (index.quoted, index.applied) =
+                generated(&mut self.interner, &reached, &self.dependency_proc_macros);
             let aliased: Vec<_> = index
                 .origins
                 .iter()
@@ -1173,6 +1195,7 @@ impl Indexer {
                 .filter(|call| call.expandable.is_some())
                 .filter_map(|call| call.crate_root)
                 .collect(),
+            proc_macros: proc_macros(&self.interner, &reached).1,
             paths: index.paths,
             hidden: reached
                 .contributions()

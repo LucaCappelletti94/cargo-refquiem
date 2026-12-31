@@ -11,7 +11,7 @@ use gix::ObjectId;
 use toml::{Table, Value};
 
 use crate::git::{Snapshot, TreeSnapshot, WorkTreeSnapshot, relative};
-use crate::index::Indexer;
+use crate::index::{Indexer, ProcMacros};
 use crate::intern::{PathId, Sym};
 use crate::manifest::{self, DEPENDENCY_TABLES, Dependency, Manifests, Member, TargetKind, join};
 use crate::{Error, HashMap, HashSet, Skipped};
@@ -52,6 +52,8 @@ pub(crate) struct Layer {
     pub(crate) roots: HashSet<Sym>,
     /// Identifiers their item-position macros may turn into items.
     pub(crate) macro_idents: HashSet<Sym>,
+    /// The procedural macros of the dependencies and of the crates they re-export from.
+    proc_macros: ProcMacros,
 }
 
 /// The items of removed dependencies.
@@ -132,7 +134,9 @@ pub(crate) fn head(
         })
         .collect();
     roots.extend(renamed);
-    libraries(indexer, &metadata, &roots, Some(&sources))
+    let mut layer = libraries(indexer, &metadata, &roots, Some(&sources))?;
+    indexer.dependency_proc_macros = std::mem::take(&mut layer.proc_macros);
+    Ok(layer)
 }
 
 /// The public paths of the `removals` that neither set of `alive` paths has. A removal whose
@@ -340,6 +344,7 @@ fn locked(lock: &Table, member: &str, package: &str) -> Option<(String, Option<S
 /// The public paths of the `roots` packages, each by the name its dependent spells it, with
 /// the libraries they re-export from indexed to resolve those re-exports. A package listed in
 /// `sources` reads its library root from that source, every other from its manifest directory.
+/// A proc-macro crate has no public paths and is read for its macros alone.
 ///
 /// The `#[macro_export]` macros the indexed libraries define are registered, and the libraries
 /// are indexed again while that gives an invocation a definition it lacked, as diesel's
@@ -364,16 +369,18 @@ fn libraries(
         .map(|(_, name)| indexer.interner.sym(name))
         .collect();
     let mut found;
+    let mut proc_macros;
     loop {
         let mut queue = roots.to_vec();
         let mut done = HashSet::new();
         found = Vec::new();
+        proc_macros = ProcMacros::default();
         while let Some((id, name)) = queue.pop() {
             if !done.insert((id.clone(), name.clone())) {
                 continue;
             }
-            let Some((dir, root)) = packages.get(&id).and_then(|package| library_root(package))
-            else {
+            let package = packages[&id];
+            let Some((dir, root)) = library_root(package) else {
                 continue;
             };
             let library = match sources.and_then(|sources| sources.get(dir)) {
@@ -389,6 +396,12 @@ fn libraries(
                     indexer.library(&snapshot, "", &root, &name, &id.repr)?
                 }
             };
+            if lib_target(package).is_none() {
+                for (name, generated) in library.proc_macros {
+                    proc_macros.entry(name).or_default().extend(generated);
+                }
+                continue;
+            }
             if let Some(node) = nodes.get(&id) {
                 let reached = library
                     .use_roots()
@@ -416,15 +429,17 @@ fn libraries(
             .iter()
             .flat_map(|library| library.macro_idents.iter().copied())
             .collect(),
+        proc_macros,
         paths: indexer.public_paths(&found, &root_syms),
         roots: root_syms.into_iter().collect(),
     })
 }
 
-/// The directory of `package` and its library root relative to it, `None` for a package
-/// without a library target, as a proc-macro crate, or whose root lies outside it.
+/// The directory of `package` and its library or proc-macro root relative to it, `None` for a
+/// package without either target or whose root lies outside it.
 fn library_root(package: &cargo_metadata::Package) -> Option<(&Path, String)> {
-    let target = lib_target(package)?;
+    let target =
+        lib_target(package).or_else(|| package.targets.iter().find(|t| t.is_proc_macro()))?;
     let dir = package.manifest_path.parent()?.as_std_path();
     let root = relative(dir, target.src_path.as_std_path())?;
     Some((dir, root))
