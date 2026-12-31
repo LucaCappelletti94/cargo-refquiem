@@ -12,7 +12,7 @@ use gix::ObjectId;
 use toml::{Table, Value};
 
 use crate::git::{Snapshot, TreeSnapshot, WorkTreeSnapshot, relative};
-use crate::index::{Generated, Indexer, Library, ProcMacros};
+use crate::index::{BlanketImpl, Generated, Indexer, Library, ProcMacros};
 use crate::intern::{PathId, Sym};
 use crate::manifest::{self, DEPENDENCY_TABLES, Dependency, Manifests, Member, TargetKind, join};
 use crate::{Error, HashMap, HashSet, Skipped};
@@ -56,6 +56,8 @@ pub(crate) struct Layer {
     /// The procedural macros of each proc-macro crate among the dependencies and the crates they
     /// re-export from.
     proc_macros: Vec<(PackageId, ProcMacros)>,
+    /// The blanket impls of their public traits.
+    impls: Vec<BlanketImpl>,
 }
 
 /// The items of removed dependencies.
@@ -138,6 +140,7 @@ pub(crate) fn head(
     roots.extend(renamed);
     let graph = Graph::new(&metadata, Some(&sources));
     let mut layer = libraries(indexer, &graph, &roots)?;
+    indexer.dependency_impls = std::mem::take(&mut layer.impls);
     for (id, macros) in std::mem::take(&mut layer.proc_macros) {
         let helpers = graph.helpers(indexer, &id)?;
         for (name, generated) in macros {
@@ -333,7 +336,7 @@ fn path_library(
     };
     let library = indexer.library(tree, &package, &lib.root, &name, &package)?;
     let root = indexer.interner.sym(&name);
-    Ok(indexer.public_paths(&[library], &[root]))
+    Ok(indexer.public_paths(&[library], &[root]).0)
 }
 
 /// The public paths of a registry or git `dependency` of `member`, fetched at the version the
@@ -513,13 +516,15 @@ fn libraries(
             break;
         }
     }
+    let (paths, impls) = indexer.public_paths(&found, &root_syms);
     Ok(Layer {
         macro_idents: found
             .iter()
             .flat_map(|library| library.macro_idents.iter().copied())
             .collect(),
         proc_macros,
-        paths: indexer.public_paths(&found, &root_syms),
+        impls,
+        paths,
         roots: root_syms.into_iter().collect(),
     })
 }

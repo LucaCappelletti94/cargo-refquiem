@@ -597,6 +597,87 @@ fn a_member_a_dependency_proc_macro_generates_is_not_reported() {
     assert_eq!(rows, ["fixture::Failure::inner", "fixture::Plain::fmt"]);
 }
 
+#[test]
+fn a_method_a_dependency_blanket_impl_gives_a_type_is_not_reported() {
+    let repo = Repo::new();
+    repo.vendor(
+        "streams-core",
+        "1.0.0",
+        "pub trait Stream {}\nmod ext {\n    use crate::Stream;\n    \
+         pub trait StreamExt { fn merge(); }\n    \
+         impl<T: ?Sized> StreamExt for T where T: Stream { fn merge() {} }\n}\n\
+         pub use ext::StreamExt;\n",
+    );
+    repo.vendor(
+        "streams",
+        "1.0.0",
+        "pub use streams_core::{Stream, StreamExt as Merging};\n",
+    );
+    repo.write(
+        "vendor/streams-1.0.0/Cargo.toml",
+        "[package]\nname = \"streams\"\nversion = \"1.0.0\"\nedition = \"2021\"\n\n\
+         [dependencies]\nstreams-core = \"1\"\n",
+    );
+    repo.vendor(
+        "tools",
+        "1.0.0",
+        "pub trait StreamExt { fn throttle(); }\n\
+         impl<S: streams::Stream> StreamExt for S { fn throttle() {} }\n\
+         pub trait Sorting { fn sorted(); }\nimpl<T: Iterator> Sorting for T { fn sorted() {} }\n\
+         pub trait Chained { fn chained(); }\nimpl<T: Sorting> Chained for T { fn chained() {} }\n\
+         pub trait Tap { fn tap(); }\nimpl<T: Sized> Tap for T { fn tap() {} }\n\
+         pub trait Parallel { fn parallel(); }\n\
+         impl<'a, T: 'a + ?Sized> Parallel for T where &'a T: Iterator { fn parallel() {} }\n\
+         pub trait Turned<U> { fn turned(); }\n\
+         impl<T, U: From<T>> Turned<U> for T { fn turned() {} }\n\
+         trait Sealed { fn sealed(); }\nimpl<T> Sealed for T { fn sealed() {} }\n",
+    );
+    repo.write(
+        "Cargo.toml",
+        &format!("{PACKAGE}\n[dependencies]\nstreams = \"1\"\ntools = \"1\"\n"),
+    );
+    let types = "pub struct Flow;\nimpl streams::Stream for Flow {}\n\
+        pub struct Count;\nimpl Iterator for Count { type Item = u8; fn next(&mut self) -> Option<u8> { None } }\n";
+    let methods = [
+        "merge", "throttle", "sorted", "chained", "tap", "parallel", "turned", "sealed",
+    ];
+    let by_hand = methods.join("() {}\n    pub fn ");
+    repo.write(
+        "src/lib.rs",
+        &format!(
+            "{types}impl Flow {{\n    pub fn {by_hand}() {{}}\n}}\n\
+             impl Count {{\n    pub fn {by_hand}() {{}}\n}}\n"
+        ),
+    );
+    repo.lock();
+    repo.commit("by hand");
+    repo.write("src/lib.rs", types);
+    let flow = methods.join("` and `Flow::");
+    let count = methods.join("` and `Count::");
+    repo.write(
+        "README.md",
+        &format!("`Flow::{flow}`\n\n`Count::{count}`\n"),
+    );
+    repo.commit("leave them to the dependencies");
+
+    let rows: Vec<String> = found_by_path(&repo).into_iter().map(|m| m.0).collect();
+    assert_eq!(
+        rows,
+        [
+            "fixture::Count::merge",
+            "fixture::Count::parallel",
+            "fixture::Count::sealed",
+            "fixture::Count::throttle",
+            "fixture::Count::turned",
+            "fixture::Flow::chained",
+            "fixture::Flow::parallel",
+            "fixture::Flow::sealed",
+            "fixture::Flow::sorted",
+            "fixture::Flow::turned",
+        ]
+    );
+}
+
 /// The manifest of package `name` at 1.0.0 followed by `rest`.
 fn manifest(name: &str, rest: &str) -> String {
     format!("[package]\nname = \"{name}\"\nversion = \"1.0.0\"\nedition = \"2021\"\n{rest}")

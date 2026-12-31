@@ -9,6 +9,7 @@ use syn::{Attribute, Fields, ImplItem, Item, Token, TraitItem, Type, UseTree, Vi
 use crate::definition::{Definer, Definition, Reach, signature_start};
 use crate::resolve::{self, Named};
 use crate::signature::{Param, Signature};
+use crate::stdlib::IMPLICIT_TRAITS;
 use crate::{HashSet, ItemKind, serde_names::Container};
 
 /// The segment before a serialized spelling in a path, which no identifier can spell.
@@ -1394,8 +1395,21 @@ fn type_path(ty: &Type) -> Option<Vec<String>> {
     Some(path_segments(&path.path))
 }
 
+/// Whether a syntax node names `parameter`.
+struct Mentions<'a> {
+    parameter: &'a syn::Ident,
+    found: bool,
+}
+
+impl Visit<'_> for Mentions<'_> {
+    fn visit_ident(&mut self, ident: &syn::Ident) {
+        self.found |= ident == self.parameter;
+    }
+}
+
 /// The paths of the traits bounding the type parameter `path` names, inline or in the `where`
-/// clause of `generics`, `None` when it names no type parameter.
+/// clause of `generics`. `None` when it names no type parameter, or one that only bounds on other
+/// types restrict, as `&T: IntoIterator` does.
 fn parameter_bounds(generics: &syn::Generics, path: &[String]) -> Option<Vec<Vec<String>>> {
     let [name] = path else {
         return None;
@@ -1403,25 +1417,38 @@ fn parameter_bounds(generics: &syn::Generics, path: &[String]) -> Option<Vec<Vec
     let parameter = generics
         .type_params()
         .find(|parameter| strip_raw(&parameter.ident.to_string()) == name)?;
-    let clauses = generics
-        .where_clause
-        .iter()
-        .flat_map(|clause| &clause.predicates)
-        .filter_map(|predicate| match predicate {
-            syn::WherePredicate::Type(bounded) => Some(bounded),
+    let mut bounds: Vec<_> = parameter.bounds.iter().collect();
+    let mut elsewhere = Mentions {
+        parameter: &parameter.ident,
+        found: false,
+    };
+    for other in generics.type_params() {
+        if other.ident != parameter.ident {
+            elsewhere.visit_type_param(other);
+        }
+    }
+    for predicate in generics.where_clause.iter().flat_map(|c| &c.predicates) {
+        match predicate {
+            syn::WherePredicate::Type(bounded)
+                if type_path(&bounded.bounded_ty).as_deref() == Some(path) =>
+            {
+                bounds.extend(&bounded.bounds);
+            }
+            _ => elsewhere.visit_where_predicate(predicate),
+        }
+    }
+    let traits: Vec<_> = bounds
+        .into_iter()
+        .filter_map(|bound| match bound {
+            syn::TypeParamBound::Trait(bound) => Some(path_segments(&bound.path)),
             _ => None,
         })
-        .filter(|bounded| type_path(&bounded.bounded_ty).as_deref() == Some(path))
-        .flat_map(|bounded| &bounded.bounds);
-    let bounds = parameter.bounds.iter().chain(clauses);
-    Some(
-        bounds
-            .filter_map(|bound| match bound {
-                syn::TypeParamBound::Trait(bound) => Some(path_segments(&bound.path)),
-                _ => None,
-            })
-            .collect(),
-    )
+        .filter(|path| {
+            path.last()
+                .is_some_and(|name| !IMPLICIT_TRAITS.contains(&name.as_str()))
+        })
+        .collect();
+    (!traits.is_empty() || !elsewhere.found).then_some(traits)
 }
 
 /// The segments of `path` without generic arguments.
