@@ -5,13 +5,14 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
-use cargo_metadata::{CargoOpt, Metadata, MetadataCommand, PackageId};
+use cargo_metadata::{CargoOpt, DependencyKind, Metadata, MetadataCommand, NodeDep, PackageId};
 use gix::ObjectId;
 use toml::{Table, Value};
 
 use crate::git::{Snapshot, TreeSnapshot, WorkTreeSnapshot, relative};
-use crate::index::{Indexer, ProcMacros};
+use crate::index::{Generated, Indexer, Library, ProcMacros};
 use crate::intern::{PathId, Sym};
 use crate::manifest::{self, DEPENDENCY_TABLES, Dependency, Manifests, Member, TargetKind, join};
 use crate::{Error, HashMap, HashSet, Skipped};
@@ -52,8 +53,9 @@ pub(crate) struct Layer {
     pub(crate) roots: HashSet<Sym>,
     /// Identifiers their item-position macros may turn into items.
     pub(crate) macro_idents: HashSet<Sym>,
-    /// The procedural macros of the dependencies and of the crates they re-export from.
-    proc_macros: ProcMacros,
+    /// The procedural macros of each proc-macro crate among the dependencies and the crates they
+    /// re-export from.
+    proc_macros: Vec<(PackageId, ProcMacros)>,
 }
 
 /// The items of removed dependencies.
@@ -134,9 +136,123 @@ pub(crate) fn head(
         })
         .collect();
     roots.extend(renamed);
-    let mut layer = libraries(indexer, &metadata, &roots, Some(&sources))?;
-    indexer.dependency_proc_macros = std::mem::take(&mut layer.proc_macros);
+    let graph = Graph::new(&metadata, Some(&sources));
+    let mut layer = libraries(indexer, &graph, &roots)?;
+    for (id, macros) in std::mem::take(&mut layer.proc_macros) {
+        let helpers = graph.helpers(indexer, &id)?;
+        for (name, generated) in macros {
+            let known = indexer.dependency_proc_macros.entry(name).or_default();
+            known.extend(generated);
+            known.extend(helpers.clone());
+        }
+    }
+    for id in workspace {
+        let target = proc_macro_target(graph.packages[id]);
+        if let Some(target) = target
+            && let Some(helpers) = graph.helpers(indexer, id)?
+        {
+            let krate = indexer.interner.sym(&target.name.replace('-', "_"));
+            indexer.macro_helpers.insert(krate, helpers);
+        }
+    }
     Ok(layer)
+}
+
+/// The resolved packages of a `cargo metadata` run and where their sources are read from.
+struct Graph<'a> {
+    packages: HashMap<&'a PackageId, &'a cargo_metadata::Package>,
+    nodes: HashMap<&'a PackageId, &'a cargo_metadata::Node>,
+    /// The packages read from elsewhere than their manifest directory, by that directory.
+    sources: Option<&'a HashMap<PathBuf, Source<'a>>>,
+}
+
+impl<'a> Graph<'a> {
+    fn new(metadata: &'a Metadata, sources: Option<&'a HashMap<PathBuf, Source<'a>>>) -> Self {
+        Self {
+            packages: metadata.packages.iter().map(|p| (&p.id, p)).collect(),
+            nodes: metadata
+                .resolve
+                .iter()
+                .flat_map(|resolve| &resolve.nodes)
+                .map(|node| (&node.id, node))
+                .collect(),
+            sources,
+        }
+    }
+
+    /// The library or proc-macro crate of package `id` read as crate `name`, `None` when it has
+    /// neither.
+    fn library(
+        &self,
+        indexer: &mut Indexer,
+        id: &PackageId,
+        name: &str,
+    ) -> Result<Option<Library>, Error> {
+        let Some((dir, root)) = library_root(self.packages[id]) else {
+            return Ok(None);
+        };
+        let library = match self.sources.and_then(|sources| sources.get(dir)) {
+            Some(Source::Repo(snapshot, dir)) => {
+                indexer.library(*snapshot, dir, &join(dir, &root), name, &id.repr)?
+            }
+            Some(Source::Disk(dir)) => {
+                let snapshot = WorkTreeSnapshot::new(dir.clone(), Vec::new());
+                indexer.library(&snapshot, "", &root, name, &id.repr)?
+            }
+            None => {
+                let snapshot = WorkTreeSnapshot::new(dir.to_path_buf(), Vec::new());
+                indexer.library(&snapshot, "", &root, name, &id.repr)?
+            }
+        };
+        Ok(Some(library))
+    }
+
+    /// What the libraries the proc-macro crate `id` may leave its code to quote, being the
+    /// dependencies that depend on `quote` in turn, `None` when it has none.
+    fn helpers(
+        &self,
+        indexer: &mut Indexer,
+        id: &PackageId,
+    ) -> Result<Option<Rc<Generated>>, Error> {
+        let mut names = HashSet::new();
+        let mut seen = HashSet::new();
+        let mut stack = vec![id];
+        while let Some(id) = stack.pop() {
+            for dep in self.normal_dependencies(id) {
+                let package = self.packages[&dep.pkg];
+                let quotes = self
+                    .normal_dependencies(&dep.pkg)
+                    .any(|dep| self.packages[&dep.pkg].name.as_str() == "quote");
+                // `syn` reaches `quote` for its traits and generates nothing.
+                if !quotes
+                    || package.name.as_str() == "syn"
+                    || lib_target(package).is_none()
+                    || !seen.insert(&dep.pkg)
+                {
+                    continue;
+                }
+                if let Some(library) = self.library(indexer, &dep.pkg, &dep.name)? {
+                    names.extend(library.quoted);
+                }
+                stack.push(&dep.pkg);
+            }
+        }
+        Ok((!names.is_empty()).then(|| Rc::new(Generated::quoting(names))))
+    }
+
+    /// The dependencies package `id` is built with, leaving out those of its tests and build
+    /// script.
+    fn normal_dependencies(&self, id: &PackageId) -> impl Iterator<Item = &'a NodeDep> {
+        self.nodes
+            .get(id)
+            .into_iter()
+            .flat_map(|node| &node.deps)
+            .filter(|dep| {
+                dep.dep_kinds
+                    .iter()
+                    .any(|kind| kind.kind == DependencyKind::Normal)
+            })
+    }
 }
 
 /// The public paths of the `removals` that neither set of `alive` paths has. A removal whose
@@ -290,9 +406,8 @@ fn fetched(
         })?;
     let layer = libraries(
         indexer,
-        &metadata,
+        &Graph::new(&metadata, None),
         &[(root.pkg.clone(), root.name.clone())],
-        None,
     )?;
     let paths = layer.paths;
     memo.insert(id, paths.clone());
@@ -342,9 +457,8 @@ fn locked(lock: &Table, member: &str, package: &str) -> Option<(String, Option<S
 }
 
 /// The public paths of the `roots` packages, each by the name its dependent spells it, with
-/// the libraries they re-export from indexed to resolve those re-exports. A package listed in
-/// `sources` reads its library root from that source, every other from its manifest directory.
-/// A proc-macro crate has no public paths and is read for its macros alone.
+/// the libraries they re-export from indexed to resolve those re-exports. A proc-macro crate has
+/// no public paths and is read for its macros alone.
 ///
 /// The `#[macro_export]` macros the indexed libraries define are registered, and the libraries
 /// are indexed again while that gives an invocation a definition it lacked, as diesel's
@@ -352,18 +466,9 @@ fn locked(lock: &Table, member: &str, package: &str) -> Option<(String, Option<S
 /// dependency's are then expanded alike.
 fn libraries(
     indexer: &mut Indexer,
-    metadata: &Metadata,
+    graph: &Graph<'_>,
     roots: &[(PackageId, String)],
-    sources: Option<&HashMap<PathBuf, Source<'_>>>,
 ) -> Result<Layer, Error> {
-    let packages: HashMap<&PackageId, &cargo_metadata::Package> =
-        metadata.packages.iter().map(|p| (&p.id, p)).collect();
-    let nodes: HashMap<&PackageId, &cargo_metadata::Node> = metadata
-        .resolve
-        .iter()
-        .flat_map(|resolve| &resolve.nodes)
-        .map(|node| (&node.id, node))
-        .collect();
     let root_syms: Vec<_> = roots
         .iter()
         .map(|(_, name)| indexer.interner.sym(name))
@@ -374,35 +479,19 @@ fn libraries(
         let mut queue = roots.to_vec();
         let mut done = HashSet::new();
         found = Vec::new();
-        proc_macros = ProcMacros::default();
+        proc_macros = Vec::new();
         while let Some((id, name)) = queue.pop() {
             if !done.insert((id.clone(), name.clone())) {
                 continue;
             }
-            let package = packages[&id];
-            let Some((dir, root)) = library_root(package) else {
+            let Some(library) = graph.library(indexer, &id, &name)? else {
                 continue;
             };
-            let library = match sources.and_then(|sources| sources.get(dir)) {
-                Some(Source::Repo(snapshot, dir)) => {
-                    indexer.library(*snapshot, dir, &join(dir, &root), &name, &id.repr)?
-                }
-                Some(Source::Disk(dir)) => {
-                    let snapshot = WorkTreeSnapshot::new(dir.clone(), Vec::new());
-                    indexer.library(&snapshot, "", &root, &name, &id.repr)?
-                }
-                None => {
-                    let snapshot = WorkTreeSnapshot::new(dir.to_path_buf(), Vec::new());
-                    indexer.library(&snapshot, "", &root, &name, &id.repr)?
-                }
-            };
-            if lib_target(package).is_none() {
-                for (name, generated) in library.proc_macros {
-                    proc_macros.entry(name).or_default().extend(generated);
-                }
+            if lib_target(graph.packages[&id]).is_none() {
+                proc_macros.push((id, library.proc_macros));
                 continue;
             }
-            if let Some(node) = nodes.get(&id) {
+            if let Some(node) = graph.nodes.get(&id) {
                 let reached = library
                     .use_roots()
                     .chain(library.macro_crates.iter().copied());
@@ -438,11 +527,15 @@ fn libraries(
 /// The directory of `package` and its library or proc-macro root relative to it, `None` for a
 /// package without either target or whose root lies outside it.
 fn library_root(package: &cargo_metadata::Package) -> Option<(&Path, String)> {
-    let target =
-        lib_target(package).or_else(|| package.targets.iter().find(|t| t.is_proc_macro()))?;
+    let target = lib_target(package).or_else(|| proc_macro_target(package))?;
     let dir = package.manifest_path.parent()?.as_std_path();
     let root = relative(dir, target.src_path.as_std_path())?;
     Some((dir, root))
+}
+
+/// The proc-macro target of `package`.
+fn proc_macro_target(package: &cargo_metadata::Package) -> Option<&cargo_metadata::Target> {
+    package.targets.iter().find(|t| t.is_proc_macro())
 }
 
 /// The library target of `package`, however its crate type is spelled.
