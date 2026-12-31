@@ -32,6 +32,17 @@ impl Layer {
     }
 }
 
+/// The traits a type implements without an impl or a derive naming them.
+pub(crate) const IMPLICIT_TRAITS: [&str; 7] = [
+    "Any",
+    "RefUnwindSafe",
+    "Send",
+    "Sized",
+    "Sync",
+    "Unpin",
+    "UnwindSafe",
+];
+
 /// The `core`, `alloc`, `std` and `proc_macro` layers.
 pub(crate) fn layers() -> [Layer; 4] {
     [

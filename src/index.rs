@@ -129,6 +129,19 @@ type UseDecl = (Vec<Sym>, Vec<Sym>, Option<Sym>, bool);
 /// A lend: the module it sits in, the owner reaching the members and their source as written.
 type LendDecl = (Vec<Sym>, Vec<Sym>, Vec<Sym>);
 
+/// An impl of a trait for every type meeting its bounds: the module it sits in, the trait and
+/// the bounds as written.
+type BoundedDecl = (Vec<Sym>, Vec<Sym>, Vec<Vec<Sym>>);
+
+/// A trait an impl or a bound names.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum TraitName {
+    /// Declared in the workspace.
+    Declared(PathId),
+    /// Declared elsewhere, by its last segment.
+    Outside(Sym),
+}
+
 /// A named `use` of any visibility: the module it sits in, its source as written and the name.
 type Import = (Vec<Sym>, Vec<Sym>, Sym);
 
@@ -163,6 +176,7 @@ struct Contribution {
     lends: Vec<LendDecl>,
     /// The standard traits blanket impls of the standard library give the file's types.
     blanket: Vec<LendDecl>,
+    bounded: Vec<BoundedDecl>,
     traits: Vec<Implemented>,
     declared_traits: Vec<(PathId, bool)>,
     locals: Vec<Sym>,
@@ -1340,6 +1354,16 @@ impl Indexer {
         out.macro_rules = self.rules(&module, items);
         out.lends = self.lends(&module, &imports, &items.lends);
         out.blanket = self.lends(&module, &imports, &items.blanket);
+        for bounded in &items.bounded {
+            let within = self.within(&module, &bounded.module);
+            let source = imported(&imports, &within, self.syms(&bounded.trait_path));
+            let bounds = bounded
+                .bounds
+                .iter()
+                .map(|bound| imported(&imports, &within, self.syms(bound)))
+                .collect();
+            out.bounded.push((within, source, bounds));
+        }
         out.locals = self.syms(&items.locals);
         out.quoted = self.syms(&items.quoted);
         out.applied = items
@@ -1905,8 +1929,103 @@ impl Indexer {
                 }
             }
         }
+        self.bounded_lends(reached, index, &mut lent);
         self.stand_for_aliases(&mut lent, &index.origins, &[]);
         lent
+    }
+
+    /// Adds to `lent` the traits the blanket impls of `reached` implement for each type of
+    /// `index` whose impls and derives meet their bounds.
+    fn bounded_lends(&self, reached: &Reached, index: &Index, lent: &mut Reexports) {
+        let impls: Vec<_> = reached
+            .contributions()
+            .flat_map(|c| &c.bounded)
+            .filter_map(|(module, source, bounds)| {
+                // Only the crate declaring a trait may implement it for a bare parameter.
+                let implemented = self.declared(index, module, source)?;
+                let bounds: Vec<_> = bounds
+                    .iter()
+                    .map(|bound| (self.trait_name(index, module, bound), bound))
+                    .filter(|(name, _)| !self.is_implicit(*name))
+                    .collect();
+                Some((implemented, bounds))
+            })
+            .collect();
+        if impls.is_empty() {
+            return;
+        }
+        let mut implemented: HashMap<PathId, HashSet<TraitName>> = index
+            .paths
+            .iter()
+            .filter(|&&id| {
+                matches!(
+                    self.interner.kind(id),
+                    ItemKind::Struct | ItemKind::Enum | ItemKind::Union
+                )
+            })
+            .map(|&id| (origin(&index.origins, id), HashSet::new()))
+            .collect();
+        for contribution in reached.contributions() {
+            for (module, owner, source) in contribution.lends.iter().chain(&contribution.blanket) {
+                if let Some(owner) = self.declared(index, module, owner)
+                    && let Some(traits) = implemented.get_mut(&owner)
+                {
+                    traits.insert(self.trait_name(index, module, source));
+                }
+            }
+            for (id, macros) in &contribution.applied {
+                let derived = macros.iter().map(|&name| TraitName::Outside(name));
+                implemented.entry(*id).or_default().extend(derived);
+            }
+        }
+        // An impl may be bounded by a trait another blanket impl implements.
+        let mut grew = true;
+        while grew {
+            grew = false;
+            for &(source, ref bounds) in &impls {
+                for (&owner, traits) in &mut implemented {
+                    let met = bounds.iter().all(|(bound, written)| {
+                        // A derive names the trait by its last segment, wherever it is declared.
+                        traits.contains(bound)
+                            || written
+                                .last()
+                                .is_some_and(|&last| traits.contains(&TraitName::Outside(last)))
+                    });
+                    if met && traits.insert(TraitName::Declared(source)) {
+                        grew = true;
+                        lent.entry(self.interner.segments(owner).to_vec())
+                            .or_default()
+                            .push(self.interner.segments(source).to_vec());
+                    }
+                }
+            }
+        }
+    }
+
+    /// The trait `path` names from `module`.
+    fn trait_name(&self, index: &Index, module: &[Sym], path: &[Sym]) -> TraitName {
+        self.declared(index, module, path).map_or(
+            TraitName::Outside(path[path.len() - 1]),
+            TraitName::Declared,
+        )
+    }
+
+    /// Whether every type may implement the trait `name` without saying so.
+    fn is_implicit(&self, name: TraitName) -> bool {
+        matches!(name, TraitName::Outside(name)
+            if stdlib::IMPLICIT_TRAITS.contains(&self.interner.name(name)))
+    }
+
+    /// The item of `index` that `path` names from `module`, there or from a crate root.
+    fn declared(&self, index: &Index, module: &[Sym], path: &[Sym]) -> Option<PathId> {
+        let local = self.resolve(module, path, module[0]);
+        local
+            .as_deref()
+            .into_iter()
+            .chain([path])
+            .filter_map(|path| self.interner.find_path(path))
+            .find(|id| index.paths.contains(id))
+            .map(|id| origin(&index.origins, id))
     }
 
     /// Copies below each lend's owner the members its source has, once both are among `paths`.

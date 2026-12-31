@@ -1670,6 +1670,61 @@ fn a_member_the_standard_library_provides_is_live() {
 }
 
 #[test]
+fn a_method_a_blanket_impl_gives_a_type_is_live() {
+    let traits = "pub trait Named {}\npub trait Sized2 {}\n\
+        pub trait Label { fn label(); }\npub trait Both { fn both(); }\n\
+        pub trait Copied { fn copied(); }\npub trait Chained { fn chained(); }\n\
+        pub trait Every { fn every(); }\npub trait Boxed { fn boxed(); }\n\
+        pub trait Shown { fn shown(); }\n";
+    let types = "impl Named for Full {}\nimpl Sized2 for Full {}\nimpl Named for Half {}\n\
+        impl std::fmt::Display for Full {}\n#[derive(Clone)]\npub struct Full;\n\
+        pub struct Half;\npub struct Bare;\n";
+    let by_hand: String = ["Full", "Half", "Bare"]
+        .iter()
+        .flat_map(|owner| {
+            [
+                "label", "both", "copied", "chained", "every", "boxed", "shown",
+            ]
+            .map(|name| format!("impl {owner} {{ pub fn {name}() {{}} }}\n"))
+        })
+        .collect();
+    let blanket = "impl<T: Named> Label for T { fn label() {} }\n\
+        impl<'a, T: Named + 'a> Both for T where 'a: 'a, T: Sized2 { fn both() {} }\n\
+        impl<T: Clone + Send + ?Sized + 'static> Copied for T { fn copied() {} }\n\
+        impl<T: Label> Chained for T { fn chained() {} }\n\
+        impl<T> Every for T { fn every() {} }\n\
+        impl<T: Named> Boxed for Box<T> { fn boxed() {} }\n\
+        impl<T: std::fmt::Display> Shown for T { fn shown() {} }\n";
+    let mentions = "`Full::label`, `Full::both`, `Full::copied`, `Full::chained`, `Full::every`, \
+        `Full::boxed` and `Full::shown`.\n\n\
+        `Half::label`, `Half::both`, `Half::copied`, `Half::chained`, `Half::every`, \
+        `Half::boxed` and `Half::shown`.\n\n\
+        `Bare::label`, `Bare::both`, `Bare::copied`, `Bare::chained`, `Bare::every`, \
+        `Bare::boxed` and `Bare::shown`.\n";
+
+    assert_eq!(
+        removed_between(
+            &format!("{traits}{types}{by_hand}"),
+            &format!("{traits}{types}{blanket}"),
+            mentions
+        ),
+        [
+            "fixture::Bare::both",
+            "fixture::Bare::boxed",
+            "fixture::Bare::chained",
+            "fixture::Bare::copied",
+            "fixture::Bare::label",
+            "fixture::Bare::shown",
+            "fixture::Full::boxed",
+            "fixture::Half::both",
+            "fixture::Half::boxed",
+            "fixture::Half::copied",
+            "fixture::Half::shown",
+        ]
+    );
+}
+
+#[test]
 fn a_default_of_a_trait_in_another_workspace_crate_is_live_on_the_type() {
     let repo = Repo::new();
     repo.write(
