@@ -537,6 +537,67 @@ fn a_member_a_workspace_proc_macro_applied_to_its_type_declares_is_not_reported(
 }
 
 #[test]
+fn a_member_a_dependency_proc_macro_generates_is_not_reported() {
+    let repo = Repo::new();
+    repo.vendor("errs", "1.0.0", "pub use errs_impl::*;\n");
+    repo.write(
+        "vendor/errs-1.0.0/Cargo.toml",
+        "[package]\nname = \"errs\"\nversion = \"1.0.0\"\nedition = \"2021\"\n\n\
+         [dependencies]\nerrs-impl = \"1\"\n",
+    );
+    repo.vendor(
+        "errs-impl",
+        "1.0.0",
+        "mod expand;\n#[proc_macro_derive(Error, attributes(error))]\n\
+         pub fn derive_error(input: TokenStream) -> TokenStream { expand::derive(input) }\n",
+    );
+    repo.write(
+        "vendor/errs-impl-1.0.0/src/expand.rs",
+        "pub fn derive(input: TokenStream) -> TokenStream {\n    \
+         quote! { impl Display for #name { fn fmt() {} } impl From<#source> for #name { fn from() {} } }\n}\n",
+    );
+    repo.vendor(
+        "wrapping",
+        "1.0.0",
+        "#[proc_macro_attribute]\npub fn wrap(_: TokenStream, input: TokenStream) -> TokenStream {\n    \
+         quote! { impl #name { fn inner() {} } }\n}\n",
+    );
+    for name in ["errs-impl", "wrapping"] {
+        repo.write(
+            &format!("vendor/{name}-1.0.0/Cargo.toml"),
+            &format!(
+                "[package]\nname = \"{name}\"\nversion = \"1.0.0\"\nedition = \"2021\"\n\n\
+                 [lib]\nproc-macro = true\n"
+            ),
+        );
+    }
+    repo.write(
+        "Cargo.toml",
+        &format!("{PACKAGE}\n[dependencies]\nerrs = \"1\"\nwrapping = \"1\"\n"),
+    );
+    repo.write(
+        "src/lib.rs",
+        "pub enum Failure {}\nimpl Failure {\n    pub fn fmt() {}\n    pub fn from() {}\n    \
+         pub fn inner() {}\n}\n\
+         pub struct Wrapped;\nimpl Wrapped {\n    pub fn inner() {}\n}\n\
+         pub struct Plain;\nimpl Plain {\n    pub fn fmt() {}\n}\n",
+    );
+    repo.lock();
+    repo.commit("by hand");
+    repo.write(
+        "src/lib.rs",
+        "#[derive(Debug, errs::Error)]\npub enum Failure {}\n\
+         #[wrapping::wrap]\npub struct Wrapped;\npub struct Plain;\n\
+         /// Was `Failure::fmt`, `Failure::from`, `Failure::inner`, `Wrapped::inner` and\n\
+         /// `Plain::fmt`.\npub fn kept() {}\n",
+    );
+    repo.commit("generate them");
+
+    let rows: Vec<String> = found_by_path(&repo).into_iter().map(|m| m.0).collect();
+    assert_eq!(rows, ["fixture::Failure::inner", "fixture::Plain::fmt"]);
+}
+
+#[test]
 fn a_member_a_standard_derive_provides_is_not_reported() {
     let repo = Repo::new();
     repo.write(
