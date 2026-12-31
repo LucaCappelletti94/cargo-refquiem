@@ -40,6 +40,8 @@ pub(crate) struct FileItems {
     /// The standard traits a type implements through a blanket impl of the standard library, as
     /// `ToString` through `Display`.
     pub(crate) blanket: Vec<Lend>,
+    /// The impls of a trait for every type meeting their bounds.
+    pub(crate) bounded: Vec<Bounded>,
     /// The names no path reaches, deduplicated: the parameter names of every function, method
     /// and trait method, the type and const parameter names of every generic item, and every
     /// item a function body declares.
@@ -76,6 +78,7 @@ impl FileItems {
             .for_each(|r| nest(&mut r.module));
         self.lends.iter_mut().for_each(|l| nest(&mut l.module));
         self.blanket.iter_mut().for_each(|l| nest(&mut l.module));
+        self.bounded.iter_mut().for_each(|b| nest(&mut b.module));
         self.applied.iter_mut().for_each(|a| nest(&mut a.path));
         self.items.iter_mut().for_each(|d| d.depth += prefix.len());
     }
@@ -233,6 +236,14 @@ pub(crate) struct Lend {
     pub(crate) module: Vec<String>,
     pub(crate) owner: Vec<String>,
     pub(crate) source: Vec<String>,
+}
+
+/// An `impl<T: Bound> Trait for T`, with the paths of every trait bounding `T`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct Bounded {
+    pub(crate) module: Vec<String>,
+    pub(crate) trait_path: Vec<String>,
+    pub(crate) bounds: Vec<Vec<String>>,
 }
 
 /// A struct, enum or union and the last segment of each macro its derives and attributes name.
@@ -950,6 +961,13 @@ impl Collector<'_> {
         let trait_path = item.trait_.as_ref().map(|(path, _)| path_segments(path));
         if let Some(trait_path) = &trait_path {
             self.lend_through_impl(&segments, trait_path, &item.items);
+            if let Some(bounds) = parameter_bounds(&item.generics, &segments) {
+                self.out.bounded.push(Bounded {
+                    module: self.module.clone(),
+                    trait_path: trait_path.clone(),
+                    bounds,
+                });
+            }
         }
         if let Some((path, _)) = &item.trait_
             && let Some(implemented) = path.segments.last()
@@ -1374,6 +1392,36 @@ fn type_path(ty: &Type) -> Option<Vec<String>> {
         return None;
     }
     Some(path_segments(&path.path))
+}
+
+/// The paths of the traits bounding the type parameter `path` names, inline or in the `where`
+/// clause of `generics`, `None` when it names no type parameter.
+fn parameter_bounds(generics: &syn::Generics, path: &[String]) -> Option<Vec<Vec<String>>> {
+    let [name] = path else {
+        return None;
+    };
+    let parameter = generics
+        .type_params()
+        .find(|parameter| strip_raw(&parameter.ident.to_string()) == name)?;
+    let clauses = generics
+        .where_clause
+        .iter()
+        .flat_map(|clause| &clause.predicates)
+        .filter_map(|predicate| match predicate {
+            syn::WherePredicate::Type(bounded) => Some(bounded),
+            _ => None,
+        })
+        .filter(|bounded| type_path(&bounded.bounded_ty).as_deref() == Some(path))
+        .flat_map(|bounded| &bounded.bounds);
+    let bounds = parameter.bounds.iter().chain(clauses);
+    Some(
+        bounds
+            .filter_map(|bound| match bound {
+                syn::TypeParamBound::Trait(bound) => Some(path_segments(&bound.path)),
+                _ => None,
+            })
+            .collect(),
+    )
 }
 
 /// The segments of `path` without generic arguments.
