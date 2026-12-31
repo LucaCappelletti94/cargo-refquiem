@@ -141,6 +141,15 @@ type LendDecl = (Vec<Sym>, Vec<Sym>, Vec<Sym>);
 /// the bounds as written.
 type BoundedDecl = (Vec<Sym>, Vec<Sym>, Vec<Vec<Sym>>);
 
+/// An impl of a trait for every type meeting its bounds, once its names are resolved.
+pub(crate) struct BlanketImpl {
+    implemented: TraitName,
+    /// The path the trait's members are alive below.
+    source: Vec<Sym>,
+    /// The bounds, each with the last segment it is written with.
+    bounds: Vec<(TraitName, Sym)>,
+}
+
 /// A trait an impl or a bound names.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum TraitName {
@@ -387,6 +396,7 @@ pub(crate) struct Library {
     exposed: Vec<PathId>,
     uses: Vec<UseDecl>,
     lends: Vec<LendDecl>,
+    bounded: Vec<BoundedDecl>,
     traits: Vec<Implemented>,
     declared_traits: Vec<(PathId, bool)>,
     /// Identifiers its item-position macros may turn into items, in any module.
@@ -549,6 +559,8 @@ pub(crate) struct Indexer {
     /// What the libraries each proc-macro crate of head's workspace leaves its code to quote, by
     /// the crate's name.
     pub(crate) macro_helpers: HashMap<Sym, Rc<Generated>>,
+    /// The blanket impls of public traits in head's dependencies.
+    pub(crate) dependency_impls: Vec<BlanketImpl>,
     /// The item-position macros head invokes without expanding them, by name, which workspace
     /// history leaves unexpanded too, as anything they produced there head may still produce.
     head_unexpanded: HashSet<Sym>,
@@ -599,6 +611,7 @@ impl Indexer {
             dependency_macros: HashMap::new(),
             dependency_proc_macros: ProcMacros::default(),
             macro_helpers: HashMap::new(),
+            dependency_impls: Vec::new(),
             head_unexpanded: HashSet::new(),
             members: BTreeMap::new(),
             crates: HashSet::new(),
@@ -1249,6 +1262,10 @@ impl Indexer {
                 .contributions()
                 .flat_map(|c| c.lends.iter().cloned())
                 .collect(),
+            bounded: reached
+                .contributions()
+                .flat_map(|c| c.bounded.iter().cloned())
+                .collect(),
             traits: reached
                 .contributions()
                 .flat_map(|c| c.traits.iter().cloned())
@@ -1260,8 +1277,13 @@ impl Indexer {
         })
     }
 
-    /// Publicly reachable paths from `roots` after resolving library re-exports.
-    pub(crate) fn public_paths(&mut self, libraries: &[Library], roots: &[Sym]) -> HashSet<PathId> {
+    /// Publicly reachable paths from `roots` after resolving library re-exports, with the blanket
+    /// impls of the traits among them.
+    pub(crate) fn public_paths(
+        &mut self,
+        libraries: &[Library],
+        roots: &[Sym],
+    ) -> (HashSet<PathId>, Vec<BlanketImpl>) {
         let mut paths: HashSet<PathId> = libraries
             .iter()
             .flat_map(|library| library.paths.iter().copied())
@@ -1285,11 +1307,36 @@ impl Indexer {
                 .iter()
                 .map(|library| (library.hidden.as_slice(), library.exposed.as_slice())),
         );
-        let mut public = self
-            .resolved(&mut paths, hidden, &uses, &lends, &traits, &crates)
-            .public;
+        let Resolved {
+            mut public,
+            origins,
+            ..
+        } = self.resolved(&mut paths, hidden, &uses, &lends, &traits, &crates);
         public.retain(|&id| roots.contains(&self.interner.segments(id)[0]));
-        public
+        let traits: HashMap<PathId, PathId> = public
+            .iter()
+            .map(|&id| (origin(&origins, id), id))
+            .filter(|&(declared, _)| self.interner.kind(declared) == ItemKind::Trait)
+            .collect();
+        let impls = libraries
+            .iter()
+            .flat_map(|library| &library.bounded)
+            .filter_map(|(module, source, bounds)| {
+                let declared = self.resolve(module, source, module[0])?;
+                let declared = origin(&origins, self.interner.find_path(&declared)?);
+                let source = self.interner.segments(*traits.get(&declared)?);
+                let outside = |path: &[Sym]| TraitName::Outside(path[path.len() - 1]);
+                Some(BlanketImpl {
+                    implemented: outside(source),
+                    source: source.to_vec(),
+                    bounds: bounds
+                        .iter()
+                        .map(|bound| (outside(bound), bound[bound.len() - 1]))
+                        .collect(),
+                })
+            })
+            .collect();
+        (public, impls)
     }
 
     fn contribution(
@@ -1956,24 +2003,29 @@ impl Indexer {
         lent
     }
 
-    /// Adds to `lent` the traits the blanket impls of `reached` implement for each type of
-    /// `index` whose impls and derives meet their bounds.
+    /// Adds to `lent` the traits the blanket impls of `reached` and the dependencies implement for
+    /// each type of `index` whose impls and derives meet their bounds.
     fn bounded_lends(&self, reached: &Reached, index: &Index, lent: &mut Reexports) {
-        let impls: Vec<_> = reached
+        let own: Vec<_> = reached
             .contributions()
             .flat_map(|c| &c.bounded)
             .filter_map(|(module, source, bounds)| {
                 // Only the crate declaring a trait may implement it for a bare parameter.
                 let implemented = self.declared(index, module, source)?;
-                let bounds: Vec<_> = bounds
-                    .iter()
-                    .map(|bound| (self.trait_name(index, module, bound), bound))
-                    .filter(|(name, _)| !self.is_implicit(*name))
-                    .collect();
-                Some((implemented, bounds))
+                Some(BlanketImpl {
+                    implemented: TraitName::Declared(implemented),
+                    source: self.interner.segments(implemented).to_vec(),
+                    bounds: bounds
+                        .iter()
+                        .map(|bound| {
+                            let name = self.trait_name(index, module, bound);
+                            (name, bound[bound.len() - 1])
+                        })
+                        .collect(),
+                })
             })
             .collect();
-        if impls.is_empty() {
+        if own.is_empty() && self.dependency_impls.is_empty() {
             return;
         }
         let mut implemented: HashMap<PathId, HashSet<TraitName>> = index
@@ -2000,26 +2052,33 @@ impl Indexer {
                 implemented.entry(*id).or_default().extend(derived);
             }
         }
-        // An impl may be bounded by a trait another blanket impl implements.
-        let mut grew = true;
-        while grew {
-            grew = false;
-            for &(source, ref bounds) in &impls {
-                for (&owner, traits) in &mut implemented {
-                    let met = bounds.iter().all(|(bound, written)| {
-                        // A derive names the trait by its last segment, wherever it is declared.
-                        traits.contains(bound)
-                            || written
-                                .last()
-                                .is_some_and(|&last| traits.contains(&TraitName::Outside(last)))
+        let mut unmet: Vec<&BlanketImpl> = Vec::new();
+        for (owner, mut traits) in implemented {
+            let mut sources = Vec::new();
+            unmet.clear();
+            unmet.extend(own.iter().chain(&self.dependency_impls));
+            // An impl may be bounded by a trait another blanket impl implements.
+            loop {
+                let before = unmet.len();
+                unmet.retain(|blanket| {
+                    // A derive names the trait by its last segment, wherever it is declared.
+                    let met = blanket.bounds.iter().all(|&(bound, last)| {
+                        traits.contains(&bound) || traits.contains(&TraitName::Outside(last))
                     });
-                    if met && traits.insert(TraitName::Declared(source)) {
-                        grew = true;
-                        lent.entry(self.interner.segments(owner).to_vec())
-                            .or_default()
-                            .push(self.interner.segments(source).to_vec());
+                    if met {
+                        traits.insert(blanket.implemented);
+                        sources.push(blanket.source.clone());
                     }
+                    !met
+                });
+                if unmet.len() == before {
+                    break;
                 }
+            }
+            if !sources.is_empty() {
+                lent.entry(self.interner.segments(owner).to_vec())
+                    .or_default()
+                    .append(&mut sources);
             }
         }
     }
@@ -2030,12 +2089,6 @@ impl Indexer {
             TraitName::Outside(path[path.len() - 1]),
             TraitName::Declared,
         )
-    }
-
-    /// Whether every type may implement the trait `name` without saying so.
-    fn is_implicit(&self, name: TraitName) -> bool {
-        matches!(name, TraitName::Outside(name)
-            if stdlib::IMPLICIT_TRAITS.contains(&self.interner.name(name)))
     }
 
     /// The item of `index` that `path` names from `module`, there or from a crate root.
