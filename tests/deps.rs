@@ -597,6 +597,132 @@ fn a_member_a_dependency_proc_macro_generates_is_not_reported() {
     assert_eq!(rows, ["fixture::Failure::inner", "fixture::Plain::fmt"]);
 }
 
+/// The manifest of package `name` at 1.0.0 followed by `rest`.
+fn manifest(name: &str, rest: &str) -> String {
+    format!("[package]\nname = \"{name}\"\nversion = \"1.0.0\"\nedition = \"2021\"\n{rest}")
+}
+
+/// A library quoting an impl with the method `name`.
+fn quoting(name: &str) -> String {
+    format!("pub fn expand() -> TokenStream {{ quote! {{ impl #name {{ fn {name}() {{}} }} }} }}\n")
+}
+
+/// The root of a proc-macro crate whose derive `Made` leaves its code to another library.
+const DELEGATING: &str = "#[proc_macro_derive(Made)]\npub fn derive(_: TokenStream) -> TokenStream { helper::expand() }\n";
+
+/// What is reported once `derive` replaces the hand-written `methods` of a type in `repo`.
+fn reported_after_deriving(repo: &Repo, derive: &str, methods: &[&str]) -> Vec<String> {
+    let by_hand = methods.join("() {}\n    pub fn ");
+    repo.write(
+        "src/lib.rs",
+        &format!("pub struct Made;\nimpl Made {{\n    pub fn {by_hand}() {{}}\n}}\n"),
+    );
+    repo.lock();
+    repo.commit("by hand");
+    repo.write(
+        "src/lib.rs",
+        &format!("#[derive({derive})]\npub struct Made;\n"),
+    );
+    let mentions = methods.join("` and `Made::");
+    repo.write("README.md", &format!("`Made::{mentions}`\n"));
+    repo.commit("derive them");
+    found_by_path(repo).into_iter().map(|m| m.0).collect()
+}
+
+#[test]
+fn a_member_a_dependency_macro_leaves_to_a_helper_library_is_not_reported() {
+    let repo = Repo::new();
+    repo.vendor("quote", "1.0.0", "");
+    let quote = "[dependencies]\nquote = \"1\"\n";
+    let outside = repo.path().join("elsewhere.rs");
+    let elsewhere = format!("[lib]\npath = {outside:?}\n{quote}");
+    for (name, lib, rest) in [
+        ("inner-core", quoting("nested"), quote),
+        (
+            "outer-core",
+            quoting("direct"),
+            "[dependencies]\nquote = \"1\"\ninner-core = \"1\"\n",
+        ),
+        ("runtime", quoting("unquoted"), ""),
+        ("building", quoting("built"), quote),
+        ("elsewhere", String::new(), elsewhere.as_str()),
+        (
+            "outer-macro",
+            DELEGATING.to_owned(),
+            "[lib]\nproc-macro = true\n[dependencies]\nelsewhere = \"1\"\nouter-core = \"1\"\nruntime = \"1\"\n\
+             [build-dependencies]\nbuilding = \"1\"\n",
+        ),
+    ] {
+        repo.vendor(name, "1.0.0", &lib);
+        repo.write(
+            &format!("vendor/{name}-1.0.0/Cargo.toml"),
+            &manifest(name, rest),
+        );
+    }
+    repo.write(
+        "Cargo.toml",
+        &format!("{PACKAGE}\n[dependencies]\nouter-macro = \"1\"\n"),
+    );
+    repo.write("elsewhere.rs", &quoting("outside"));
+
+    assert_eq!(
+        reported_after_deriving(
+            &repo,
+            "outer_macro::Made",
+            &["direct", "nested", "unquoted", "built", "outside"]
+        ),
+        [
+            "fixture::Made::built",
+            "fixture::Made::outside",
+            "fixture::Made::unquoted"
+        ]
+    );
+}
+
+#[test]
+fn a_member_a_workspace_macro_leaves_to_a_helper_library_is_not_reported() {
+    let repo = Repo::new();
+    repo.vendor("quote", "1.0.0", "");
+    repo.vendor("shared-core", "1.0.0", &quoting("shared"));
+    repo.write(
+        "vendor/shared-core-1.0.0/Cargo.toml",
+        &manifest("shared-core", "[dependencies]\nquote = \"1\"\n"),
+    );
+    repo.write(
+        "Cargo.toml",
+        &format!(
+            "{PACKAGE}\n[workspace]\nmembers = [\"local-macro\", \"local-core\", \"unrelated\"]\n\n\
+             [dependencies]\nlocal-macro = {{ path = \"local-macro\" }}\n"
+        ),
+    );
+    for (name, lib, rest) in [
+        (
+            "local-macro",
+            DELEGATING.to_owned(),
+            "[lib]\nproc-macro = true\n[dependencies]\nlocal-core = { path = \"../local-core\" }\n\
+             shared-core = \"1\"\n",
+        ),
+        (
+            "local-core",
+            quoting("local"),
+            "[dependencies]\nquote = \"1\"\n",
+        ),
+        (
+            "unrelated",
+            quoting("other"),
+            "[dependencies]\nquote = \"1\"\n",
+        ),
+    ] {
+        repo.write(&format!("{name}/Cargo.toml"), &manifest(name, rest));
+        repo.write(&format!("{name}/src/lib.rs"), &lib);
+    }
+
+    assert_eq!(
+        reported_after_deriving(&repo, "local_macro::Made", &["local", "shared", "other"]),
+        ["fixture::Made::other"]
+    );
+}
+
 #[test]
 fn a_member_a_standard_derive_provides_is_not_reported() {
     let repo = Repo::new();

@@ -74,6 +74,14 @@ pub(crate) struct Generated {
 }
 
 impl Generated {
+    /// What macros quoting `names` may generate.
+    pub(crate) fn quoting(names: HashSet<Sym>) -> Self {
+        Self {
+            names,
+            methods_only: false,
+        }
+    }
+
     /// Whether it may generate a member `name` standing for the removed ones of `kinds`.
     pub(crate) fn replaces(&self, name: Sym, kinds: impl IntoIterator<Item = ItemKind>) -> bool {
         self.names.contains(&name)
@@ -391,6 +399,8 @@ pub(crate) struct Library {
     pub(crate) macro_crates: HashSet<Sym>,
     /// Its procedural macros by name.
     pub(crate) proc_macros: ProcMacros,
+    /// The names its `quote!` invocations declare.
+    pub(crate) quoted: HashSet<Sym>,
 }
 
 /// What each procedural macro may generate on the type applying it, by the macro's name.
@@ -430,8 +440,13 @@ fn macro_idents(interner: &mut Interner, reached: &Reached) -> HashMap<PathId, H
 }
 
 /// The names the `quote!` invocations of `reached` declare, and the procedural macros it
-/// defines. A procedural macro may generate any name its crate quotes.
-fn proc_macros(interner: &Interner, reached: &Reached) -> (HashSet<Sym>, ProcMacros) {
+/// defines. A procedural macro may generate any name its crate quotes, or that the `helpers` of
+/// its crate do.
+fn proc_macros(
+    interner: &Interner,
+    reached: &Reached,
+    helpers: &HashMap<Sym, Rc<Generated>>,
+) -> (HashSet<Sym>, ProcMacros) {
     let mut quoted: HashMap<Sym, HashSet<Sym>> = HashMap::new();
     let mut defined: HashMap<Sym, Vec<Sym>> = HashMap::new();
     for entry in &reached.entries {
@@ -448,19 +463,15 @@ fn proc_macros(interner: &Interner, reached: &Reached) -> (HashSet<Sym>, ProcMac
     let names = quoted.values().flatten().copied().collect();
     let crates: HashMap<Sym, Rc<Generated>> = quoted
         .into_iter()
-        .map(|(krate, names)| {
-            let generated = Generated {
-                names,
-                methods_only: false,
-            };
-            (krate, Rc::new(generated))
-        })
+        .map(|(krate, names)| (krate, Rc::new(Generated::quoting(names))))
         .collect();
     let macros = defined
         .into_iter()
         .map(|(name, defining)| {
-            let generated = defining.iter().map(|krate| Rc::clone(&crates[krate]));
-            (name, generated.collect())
+            let generated = defining
+                .iter()
+                .flat_map(|krate| std::iter::once(&crates[krate]).chain(helpers.get(krate)));
+            (name, generated.cloned().collect())
         })
         .collect();
     (names, macros)
@@ -472,8 +483,9 @@ fn generated(
     interner: &mut Interner,
     reached: &Reached,
     dependencies: &ProcMacros,
+    helpers: &HashMap<Sym, Rc<Generated>>,
 ) -> (HashSet<Sym>, HashMap<PathId, Vec<Rc<Generated>>>) {
-    let (names, mut macros) = proc_macros(interner, reached);
+    let (names, mut macros) = proc_macros(interner, reached, helpers);
     for (&name, generated) in dependencies {
         macros
             .entry(name)
@@ -534,6 +546,9 @@ pub(crate) struct Indexer {
     dependency_macros: HashMap<Sym, Rc<Vec<Definition>>>,
     /// The procedural macros of head's dependencies.
     pub(crate) dependency_proc_macros: ProcMacros,
+    /// What the libraries each proc-macro crate of head's workspace leaves its code to quote, by
+    /// the crate's name.
+    pub(crate) macro_helpers: HashMap<Sym, Rc<Generated>>,
     /// The item-position macros head invokes without expanding them, by name, which workspace
     /// history leaves unexpanded too, as anything they produced there head may still produce.
     head_unexpanded: HashSet<Sym>,
@@ -583,6 +598,7 @@ impl Indexer {
             expander: expand::Expander::default(),
             dependency_macros: HashMap::new(),
             dependency_proc_macros: ProcMacros::default(),
+            macro_helpers: HashMap::new(),
             head_unexpanded: HashSet::new(),
             members: BTreeMap::new(),
             crates: HashSet::new(),
@@ -724,8 +740,12 @@ impl Indexer {
                 .contributions()
                 .flat_map(|c| c.locals.iter().copied())
                 .collect();
-            (index.quoted, index.applied) =
-                generated(&mut self.interner, &reached, &self.dependency_proc_macros);
+            (index.quoted, index.applied) = generated(
+                &mut self.interner,
+                &reached,
+                &self.dependency_proc_macros,
+                &self.macro_helpers,
+            );
             let aliased: Vec<_> = index
                 .origins
                 .iter()
@@ -1182,6 +1202,7 @@ impl Indexer {
             public_only: true,
         });
         let reached = self.reach(snapshot, vec![visit], false, &HashSet::new(), &mut index)?;
+        let (quoted, proc_macros) = proc_macros(&self.interner, &reached, &HashMap::new());
         Ok(Library {
             macro_idents: macro_idents(&mut self.interner, &reached)
                 .into_values()
@@ -1209,7 +1230,8 @@ impl Indexer {
                 .filter(|call| call.expandable.is_some())
                 .filter_map(|call| call.crate_root)
                 .collect(),
-            proc_macros: proc_macros(&self.interner, &reached).1,
+            proc_macros,
+            quoted,
             paths: index.paths,
             hidden: reached
                 .contributions()
