@@ -131,6 +131,9 @@ pub(crate) struct Read {
     pub(crate) sections: Vec<usize>,
     /// Where each code span and uncompiled code block of its text starts and ends.
     pub(crate) code: Vec<(usize, usize)>,
+    /// Where each piece of running text of its comments, doc comments and Markdown starts and
+    /// ends, code blocks left out.
+    pub(crate) prose: Vec<(usize, usize)>,
 }
 
 /// Every mention in a Rust source file's comments, documentation and strings.
@@ -197,6 +200,7 @@ pub(crate) fn rust(source: &str, scan_commented_code: bool) -> Result<Read, Mark
                     if scan_commented_code || !is_code(body) {
                         scan_prose(text, offset, comment(), &mut read.mentions);
                         code_spans(text, offset, &mut read.code);
+                        read.prose.push((offset, offset + len));
                     }
                 }
                 TokenKind::Literal {
@@ -274,6 +278,7 @@ fn plain_run(source: &str, lines: &[(usize, usize)], scan_commented_code: bool, 
         removal::drop_records(text, first, &[Segment::Text(0..text.len())], out, from);
         comment_examples(source, lines, out);
         code_spans(text, first, &mut read.code);
+        read.prose.push((first, o + l));
     }
 }
 
@@ -589,6 +594,9 @@ fn markdown(
     let code = found.code.into_iter();
     read.code
         .extend(code.map(|(start, end)| (map(start), map(end))));
+    let prose = found.prose.into_iter();
+    read.prose
+        .extend(prose.map(|(start, end)| (map(start), map(end))));
     for marker in &mut found.markers {
         marker.start = map(marker.start);
     }
@@ -697,7 +705,19 @@ fn markdown_mentions(text: &str, source: Source) -> Read {
         markers,
         sections,
         code,
+        prose: prose(&segments),
     }
+}
+
+/// Where each piece of running text of `segments` starts and ends.
+fn prose(segments: &[Segment]) -> Vec<(usize, usize)> {
+    segments
+        .iter()
+        .filter_map(|segment| match segment {
+            Segment::Text(range) => Some((range.start, range.end)),
+            Segment::Code(_) | Segment::Stop => None,
+        })
+        .collect()
 }
 
 /// Adds what `event` at `range` contributes to the running text `segments`. Text inside a code

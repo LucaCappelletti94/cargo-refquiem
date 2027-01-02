@@ -948,7 +948,7 @@ fn a_working_tree_scan_leaves_an_edited_declaration_unlinked() {
     repo.write("src/version.rs", "pub const PROTOCOL_VERSION: u32 = 3;\n");
     let output = cargo_refquiem_env(
         repo.path(),
-        &["--base", "HEAD", "--markdown"],
+        &["--base", "HEAD~1", "--markdown"],
         None,
         &[
             ("GITHUB_SERVER_URL", "https://github.com"),

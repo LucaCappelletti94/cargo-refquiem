@@ -49,6 +49,9 @@ pub(crate) struct Index {
     pub(crate) written_by_hand: HashMap<Box<[Sym]>, HashSet<Sym>>,
     /// The signature of every function and method, merged over the declarations of one path.
     pub(crate) signatures: HashMap<PathId, Rc<Signature>>,
+    /// The value of every `const` and `static`, the values of the declarations of one path
+    /// joined by a space.
+    pub(crate) values: HashMap<PathId, Rc<str>>,
     /// What each declared item says, merged over the declarations of one path.
     pub(crate) definitions: HashMap<PathId, ItemDefinition>,
     /// The path each re-export, alias copy or lent member stands for.
@@ -203,6 +206,7 @@ struct Contribution {
     /// The string literals of the workspace's impl blocks whose self type resolves.
     literals: Vec<ImplLiterals>,
     signatures: Vec<(PathId, Rc<Signature>)>,
+    values: Vec<(PathId, Rc<str>)>,
     definitions: Vec<(PathId, ItemDefinition)>,
     failure: Option<String>,
     /// The digest of the fields an alias resolution reads from this contribution.
@@ -1391,6 +1395,8 @@ impl Indexer {
                     .push(reach.scope(module.len() + decl.depth).unwrap_or(0));
                 out.signatures
                     .extend(decl.signature.clone().map(|s| (id, Rc::new(s))));
+                out.values
+                    .extend(decl.value.as_deref().map(|value| (id, Rc::from(value))));
                 out.definitions
                     .extend(decl.definition.map(|definition| (id, definition)));
             }
@@ -1519,6 +1525,8 @@ impl Indexer {
                     out.scopes.push(scope);
                     out.signatures
                         .extend(member.signature.clone().map(|s| (id, Rc::new(s))));
+                    out.values
+                        .extend(member.value.as_deref().map(|value| (id, Rc::from(value))));
                     out.definitions
                         .extend(member.definition.map(|definition| (id, definition)));
                     if member.is_public() && source.is_none() {
@@ -2758,7 +2766,8 @@ fn through_owner(kind: ItemKind) -> bool {
     )
 }
 
-/// Adds the paths, signatures, definitions and files of `contribution` to `index` and `stack`.
+/// Adds the paths, signatures, values, definitions and files of `contribution` to `index` and
+/// `stack`.
 fn absorb(contribution: &Contribution, index: &mut Index, stack: &mut Vec<Rc<Visit>>) {
     index.paths.extend(contribution.paths.iter().copied());
     for (&id, &scope) in contribution.paths.iter().zip(&contribution.scopes) {
@@ -2774,6 +2783,13 @@ fn absorb(contribution: &Contribution, index: &mut Index, stack: &mut Vec<Rc<Vis
             .entry(*id)
             .and_modify(|merged| Rc::make_mut(merged).merge(signature))
             .or_insert_with(|| Rc::clone(signature));
+    }
+    for (id, value) in &contribution.values {
+        index
+            .values
+            .entry(*id)
+            .and_modify(|merged| *merged = Rc::from(format!("{merged} {value}")))
+            .or_insert_with(|| Rc::clone(value));
     }
     for &(id, definition) in &contribution.definitions {
         index
