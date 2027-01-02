@@ -136,6 +136,31 @@ fn a_comment_states_the_value_of_a_static_a_trait_default_or_an_associated_const
 }
 
 #[test]
+fn a_value_declared_under_two_cfgs_is_stated_by_either_old_value() {
+    let repo = Repo::new();
+    repo.write("src/lib.rs", "pub mod limit;\n");
+    let limit = |unix: u32, floor: u32| {
+        format!(
+            "#[cfg(unix)]\npub const LIMIT: u32 = {unix};\n#[cfg(not(unix))]\npub const LIMIT: u32 = 4;\nconst _: () = assert!(LIMIT > {floor});\n"
+        )
+    };
+    repo.write("src/limit.rs", &limit(8, 2));
+    repo.write(
+        "docs/limit.md",
+        "# Unix\n\n`LIMIT` is 8 on Unix.\n\n# Elsewhere\n\n`LIMIT` is 4 elsewhere.\n",
+    );
+    let base = repo.commit("limits");
+    repo.write("src/limit.rs", &limit(16, 3));
+    repo.commit("raise the Unix limit");
+
+    let lines: Vec<(String, usize)> = changed(&scan(&repo, &base))
+        .into_iter()
+        .map(|(path, _, _, line)| (path, line))
+        .collect();
+    assert_eq!(lines, [("fixture::limit::LIMIT".to_owned(), 3)]);
+}
+
+#[test]
 fn a_range_editing_the_mentioning_file_too_reports_nothing() {
     let (repo, base) = protocol();
     repo.write("src/version.rs", "pub const PROTOCOL_VERSION: u32 = 2;\n");
