@@ -59,6 +59,8 @@ An enum that only gained variants, a struct that only gained named fields, or a 
 
 A changed signature reports a mention only where the mention is a call with arguments and the parameter types changed, or where its section also names what changed in code, such as a parameter or type that was added, removed, renamed or replaced. Text that only names the function, `name()` and `name(...)` included, stays quiet, so check by hand any prose describing a result in plain words. In a code block, `name()` counts as a call. With `compare = "bodies"`, a body changed beside the signature reports every mention.
 
+A changed `const` or `static` value reports a mention only where its section states the old value, in prose or code, by spelling a word the old value holds more often than the new one, such as `30` when `Duration::from_secs(30)` becomes `Duration::from_secs(60)`. When the old value holds no word more often, as `[1, 2]` beside `[1, 2, 3]`, any word of it counts. Text that only names the item stays quiet.
+
 A field change a mention cannot see leaves its struct unchanged for that mention. In Rust, a field counts only where its visibility reaches the mention's module. Markdown belongs to no module, so a change to a field without `pub` counts there only when the section also names one of the struct's fields, its removed ones included.
 
 Reread each mention against the new definition and rewrite what no longer holds.

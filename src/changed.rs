@@ -5,7 +5,7 @@ use std::rc::Rc;
 use crate::definition::{Definition, Member, Reach};
 use crate::index::Index;
 use crate::intern::{Interner, PathId, Sym};
-use crate::signature::{Resigned, Signature};
+use crate::signature::{self, Resigned, Signature};
 use crate::{ChangedPart, HashMap, HashSet, ItemKind};
 
 /// What the range's starting revision declares.
@@ -13,6 +13,7 @@ use crate::{ChangedPart, HashMap, HashSet, ItemKind};
 pub(crate) struct Start {
     pub(crate) definitions: HashMap<PathId, Definition>,
     pub(crate) signatures: HashMap<PathId, Rc<Signature>>,
+    pub(crate) values: HashMap<PathId, Rc<str>>,
 }
 
 /// An item head declares, told apart from the one sharing its path.
@@ -45,6 +46,9 @@ pub(crate) struct Changed {
     /// The functions and methods of which the range changed the signature alone, or also the
     /// body where bodies are not compared.
     resigned: HashMap<PathId, Resigned>,
+    /// The `const`s and `static`s of which the range changed the value alone, each with the
+    /// words of its value at the start that text stating that value spells.
+    revalued: HashMap<PathId, HashSet<String>>,
     /// The changed item each path suffix of two or more segments names, `None` when the
     /// suffix also ends a path standing for another item.
     by_suffix: HashMap<Box<[Sym]>, Option<PathId>>,
@@ -95,6 +99,9 @@ pub(crate) enum Seen<'c> {
     /// A changed signature, which text describes only as a call with arguments or beside the
     /// words that changed.
     Resigned(&'c Resigned),
+    /// A changed value, which text describes only beside one of these words of the value it
+    /// had.
+    Revalued(&'c HashSet<String>),
     /// A change to the item it reaches.
     Changed,
 }
@@ -203,8 +210,6 @@ impl Changed {
                 );
             }
         }
-        let framed = framed(interner, &head.definitions, &start.definitions, &parts);
-        let resigned = resigned(interner, head, start, &parts, compare);
         let mut by_suffix: HashMap<Box<[Sym]>, Option<PathId>> = HashMap::new();
         let mut by_name: HashMap<Sym, Vec<Carrier>> = HashMap::new();
         for &id in &head.paths {
@@ -260,10 +265,11 @@ impl Changed {
             }
         }
         Self {
+            framed: framed(interner, &head.definitions, &start.definitions, &parts),
+            resigned: resigned(interner, head, start, &parts, compare),
+            revalued: revalued(head, start, &parts),
             parts,
             shared,
-            framed,
-            resigned,
             by_suffix,
             by_name,
         }
@@ -334,6 +340,9 @@ impl Changed {
         }
         if let Some(resigned) = self.resigned.get(&item.path) {
             return Seen::Resigned(resigned);
+        }
+        if let Some(words) = self.revalued.get(&item.path) {
+            return Seen::Revalued(words);
         }
         let Some(framed) = self.framed.get(&item.path) else {
             return Seen::Changed;
@@ -441,6 +450,24 @@ fn resigned(
                 resigned.words.remove(interner.name(own));
             }
             Some((id, resigned))
+        })
+        .collect()
+}
+
+/// The `const`s and `static`s of `parts` of which the range changed the value alone, each with
+/// the words of its value at `start` that [`signature::dropped`] keeps.
+fn revalued(
+    head: &Index,
+    start: &Start,
+    parts: &HashMap<PathId, ChangedPart>,
+) -> HashMap<PathId, HashSet<String>> {
+    parts
+        .iter()
+        .filter(|&(_, &part)| part == ChangedPart::Value)
+        .map(|(&id, _)| {
+            let then = start.values.get(&id).map_or("", |value| &**value);
+            let now = head.values.get(&id).map_or("", |value| &**value);
+            (id, signature::dropped(then, now))
         })
         .collect()
 }

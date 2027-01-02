@@ -70,6 +70,97 @@ fn a_changed_const_value_reports_the_markdown_naming_it() {
 }
 
 #[test]
+fn a_changed_value_reports_only_text_stating_the_old_one() {
+    let repo = Repo::new();
+    repo.write(
+        "src/lib.rs",
+        "pub mod version;\n/// Wire protocol version. Must match [`crate::version::PROTOCOL_VERSION`].\npub struct Handshake { pub protocol_version: u32 }\n",
+    );
+    let version = |protocol: u32, seconds: u32| {
+        format!(
+            "pub const PROTOCOL_VERSION: u32 = {protocol};\npub const TIMEOUT: std::time::Duration = std::time::Duration::from_secs({seconds});\n"
+        )
+    };
+    repo.write("src/version.rs", &version(1, 30));
+    repo.write(
+        "docs/protocol.md",
+        "# Protocol\n\nBreaking changes increment `PROTOCOL_VERSION`.\n\n# Frozen\n\n`PROTOCOL_VERSION` stays frozen at 1.\n\n# Next\n\n`PROTOCOL_VERSION` goes to 2.\n\n# Timeouts\n\nA session waits `TIMEOUT`, 30 seconds.\n\n# Limits\n\n`TIMEOUT` bounds every wait.\n",
+    );
+    let base = repo.commit("protocol 1");
+    repo.write("src/version.rs", &version(2, 60));
+    repo.commit("protocol 2");
+
+    let lines: Vec<(String, usize)> = changed(&scan(&repo, &base))
+        .into_iter()
+        .map(|(path, _, _, line)| (path, line))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            ("fixture::version::PROTOCOL_VERSION".to_owned(), 7),
+            ("fixture::version::TIMEOUT".to_owned(), 15),
+        ]
+    );
+}
+
+#[test]
+fn a_comment_states_the_value_of_a_static_a_trait_default_or_an_associated_const() {
+    let repo = Repo::new();
+    repo.write("src/lib.rs", "pub mod limits;\npub mod notes;\n");
+    let limits = |name: &str, max: u32, depth: u32| {
+        format!(
+            "pub static RELEASE_NAME: &str = \"{name}\";\npub trait Limits {{\n    const MAX: u32 = {max};\n}}\npub struct Queue;\nimpl Queue {{\n    pub const DEPTH: u32 = {depth};\n}}\n"
+        )
+    };
+    repo.write("src/limits.rs", &limits("v1", 8, 4));
+    repo.write(
+        "src/notes.rs",
+        "// RELEASE_NAME reads v1.\npub fn one() {}\n// RELEASE_NAME names the release.\npub fn two() {}\n/// Stays below [`crate::limits::Limits::MAX`], 8 by default.\npub fn three() {}\n/// Bounded by [`crate::limits::Limits::MAX`].\npub fn four() {}\n/* Queue::DEPTH is 4. */\npub fn five() {}\n/* Queue::DEPTH bounds it. */\npub fn six() {}\n",
+    );
+    let base = repo.commit("limits");
+    repo.write("src/limits.rs", &limits("v2", 16, 5));
+    repo.commit("raise the limits");
+
+    let lines: Vec<(String, usize)> = changed(&scan(&repo, &base))
+        .into_iter()
+        .map(|(path, _, _, line)| (path, line))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            ("fixture::limits::Limits::MAX".to_owned(), 5),
+            ("fixture::limits::Queue::DEPTH".to_owned(), 9),
+            ("fixture::limits::RELEASE_NAME".to_owned(), 1),
+        ]
+    );
+}
+
+#[test]
+fn a_value_declared_under_two_cfgs_is_stated_by_either_old_value() {
+    let repo = Repo::new();
+    repo.write("src/lib.rs", "pub mod limit;\n");
+    let limit = |unix: u32, floor: u32| {
+        format!(
+            "#[cfg(unix)]\npub const LIMIT: u32 = {unix};\n#[cfg(not(unix))]\npub const LIMIT: u32 = 4;\nconst _: () = assert!(LIMIT > {floor});\n"
+        )
+    };
+    repo.write("src/limit.rs", &limit(8, 2));
+    repo.write(
+        "docs/limit.md",
+        "# Unix\n\n`LIMIT` is 8 on Unix.\n\n# Elsewhere\n\n`LIMIT` is 4 elsewhere.\n",
+    );
+    let base = repo.commit("limits");
+    repo.write("src/limit.rs", &limit(16, 3));
+    repo.commit("raise the Unix limit");
+
+    let lines: Vec<(String, usize)> = changed(&scan(&repo, &base))
+        .into_iter()
+        .map(|(path, _, _, line)| (path, line))
+        .collect();
+    assert_eq!(lines, [("fixture::limit::LIMIT".to_owned(), 3)]);
+}
+
+#[test]
 fn a_range_editing_the_mentioning_file_too_reports_nothing() {
     let (repo, base) = protocol();
     repo.write("src/version.rs", "pub const PROTOCOL_VERSION: u32 = 2;\n");
@@ -288,7 +379,7 @@ fn a_rust_comment_resolves_a_bare_name_through_its_module_first() {
     repo.write("src/a.rs", "pub const MAX_DEPTH: u32 = 1;\n");
     repo.write(
         "src/b.rs",
-        "// MAX_DEPTH caps the queue.\npub use crate::a::MAX_DEPTH;\n",
+        "// MAX_DEPTH caps the queue at 1.\npub use crate::a::MAX_DEPTH;\n",
     );
     repo.write("src/c.rs", "pub const MAX_DEPTH: u8 = 1;\n");
     repo.write("README.md", "The `MAX_DEPTH` is 1.\n");
@@ -355,7 +446,7 @@ fn a_comment_reports_and_a_string_literal_does_not() {
     let (repo, _) = protocol();
     repo.write(
         "src/check.rs",
-        "// Compare against PROTOCOL_VERSION.\npub fn check() -> &'static str {\n    \"PROTOCOL_VERSION\"\n}\n",
+        "// Compare against PROTOCOL_VERSION, which is 1.\npub fn check() -> &'static str {\n    \"PROTOCOL_VERSION 1\"\n}\n",
     );
     repo.write("src/lib.rs", "pub mod check;\npub mod version;\n");
     let base_with_check = repo.commit("check");
@@ -390,9 +481,12 @@ fn shared_name() -> (Repo, String) {
     repo.write("src/a.rs", "pub const LIMIT: u32 = 1;\n");
     repo.write(
         "src/b.rs",
-        "// LIMIT bounds the queue.\npub(crate) const LIMIT: u16 = 1;\n",
+        "// LIMIT bounds the queue at 1.\npub(crate) const LIMIT: u16 = 1;\n",
     );
-    repo.write("src/c.rs", "// Check LIMIT first.\npub fn check() {}\n");
+    repo.write(
+        "src/c.rs",
+        "// Check LIMIT, which is 1.\npub fn check() {}\n",
+    );
     repo.write("README.md", "The `LIMIT` is 1.\n");
     let base = repo.commit("limits");
     (repo, base)
@@ -421,7 +515,7 @@ fn a_changed_crate_private_carrier_stays_ambiguous_in_its_crate_and_hidden_outsi
     let (repo, base) = shared_name();
     repo.write(
         "src/b.rs",
-        "// LIMIT bounds the queue.\npub(crate) const LIMIT: u16 = 2;\n",
+        "// LIMIT bounds the queue at 1.\npub(crate) const LIMIT: u16 = 2;\n",
     );
     repo.commit("raise the private limit");
 
@@ -594,7 +688,7 @@ fn schema_links(before: &str, now: &str) -> Vec<(usize, ItemKind, usize)> {
     repo.write(
         "src/parser.rs",
         "use crate::Schema;\n\
-         /// Parses the text, [`Schema::sql`].\n\
+         /// Parses the text, [`Schema::sql`] being 1.\n\
          pub fn plain() {}\n\
          /// Parses the text, [`field@Schema::sql`].\n\
          pub fn prefixed() {}\n\
@@ -1086,7 +1180,7 @@ fn a_compiled_doctest_naming_a_changed_item_is_left_to_rustdoc() {
          //! ```\n\
          //!\n\
          //! ```ignore\n\
-         //! let version = fixture::version::PROTOCOL_VERSION;\n\
+         //! assert_eq!(fixture::version::PROTOCOL_VERSION, 1);\n\
          //! ```\n\
          pub fn check() {}\n",
     );

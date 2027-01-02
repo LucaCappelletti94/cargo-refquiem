@@ -97,6 +97,8 @@ pub(crate) struct Decl {
     pub(crate) depth: usize,
     /// The signature of a function or trait method.
     pub(crate) signature: Option<Signature>,
+    /// The value of a `const` or `static`, as [`Collector::value`] spells it.
+    pub(crate) value: Option<String>,
     /// What it says, for an item a range can change without removing it.
     pub(crate) definition: Option<Definition>,
     /// The line of its name in the parsed text.
@@ -134,6 +136,8 @@ pub(crate) struct ImplMember {
     pub(crate) reach: Reach,
     /// The signature of a method.
     pub(crate) signature: Option<Signature>,
+    /// The value of an associated constant, as [`Collector::value`] spells it.
+    pub(crate) value: Option<String>,
     pub(crate) definition: Option<Definition>,
     /// The line of its name.
     pub(crate) line: u32,
@@ -332,9 +336,9 @@ impl Collector<'_> {
         for item in items {
             match item {
                 Item::Const(item) => {
-                    self.decl(&item.ident, ItemKind::Const, &item.vis);
                     let definition = self.definer().constant(item);
-                    self.define(&[&item.ident.to_string()], ItemKind::Const, definition);
+                    let value = self.value(&item.eq_token, &item.semi_token);
+                    self.constant(&item.ident, ItemKind::Const, &item.vis, definition, value);
                 }
                 Item::Enum(item) => {
                     self.enumeration(item);
@@ -367,9 +371,9 @@ impl Collector<'_> {
                 Item::Macro(item) => self.macro_item(item),
                 Item::Mod(item) => self.mod_item(item),
                 Item::Static(item) => {
-                    self.decl(&item.ident, ItemKind::Static, &item.vis);
                     let definition = self.definer().statik(item);
-                    self.define(&[&item.ident.to_string()], ItemKind::Static, definition);
+                    let value = self.value(&item.eq_token, &item.semi_token);
+                    self.constant(&item.ident, ItemKind::Static, &item.vis, definition, value);
                 }
                 Item::Struct(item) => {
                     let container = Container::new(&item.attrs);
@@ -479,6 +483,7 @@ impl Collector<'_> {
             reach,
             depth: self.module.len(),
             signature: None,
+            value: None,
             definition: None,
             line,
         });
@@ -506,6 +511,35 @@ impl Collector<'_> {
         if let Some(decl) = self.latest(names, kind) {
             decl.signature = Some(signature);
         }
+    }
+
+    /// Declares the `const` or `static` `ident` of `kind`, saying `definition` and `value`.
+    fn constant(
+        &mut self,
+        ident: &syn::Ident,
+        kind: ItemKind,
+        vis: &Visibility,
+        definition: Definition,
+        value: String,
+    ) {
+        let name = ident.to_string();
+        self.decl(ident, kind, vis);
+        self.define(&[&name], kind, definition);
+        self.initialize(&[&name], kind, Some(value));
+    }
+
+    /// Records `value` on the latest declaration of `names` with `kind`.
+    fn initialize(&mut self, names: &[&str], kind: ItemKind, value: Option<String>) {
+        if let Some(decl) = self.latest(names, kind) {
+            decl.value = value;
+        }
+    }
+
+    /// The value between `eq` and `semi`, its tokens joined by single spaces.
+    fn value(&self, eq: &Token![=], semi: &Token![;]) -> String {
+        let start = eq.spans[0].byte_range().end;
+        self.definer()
+            .spelled((start, semi.spans[0].byte_range().start))
     }
 
     /// Records `definition` on the latest declaration of `names` with `kind`.
@@ -862,8 +896,13 @@ impl Collector<'_> {
                 TraitItem::Const(c) => {
                     let name = c.ident.to_string();
                     let definition = self.definer().trait_constant(c);
-                    definitions.push((name.clone(), ItemKind::AssociatedConst, definition));
-                    (name, ItemKind::AssociatedConst, &c.ident)
+                    let value = c
+                        .default
+                        .as_ref()
+                        .map(|(eq, _)| self.value(eq, &c.semi_token));
+                    let kind = ItemKind::AssociatedConst;
+                    definitions.push((name.clone(), kind, definition, value));
+                    (name, kind, &c.ident)
                 }
                 TraitItem::Fn(f) => {
                     self.params(&f.sig);
@@ -888,7 +927,7 @@ impl Collector<'_> {
                         f.default.as_ref(),
                         f.semi_token.as_ref(),
                     );
-                    definitions.push((name.clone(), ItemKind::Method, definition));
+                    definitions.push((name.clone(), ItemKind::Method, definition, None));
                     (name, ItemKind::Method, &f.sig.ident)
                 }
                 TraitItem::Type(t) => {
@@ -899,7 +938,7 @@ impl Collector<'_> {
                         &t.type_token,
                         &t.semi_token,
                     );
-                    definitions.push((name.clone(), ItemKind::AssociatedType, definition));
+                    definitions.push((name.clone(), ItemKind::AssociatedType, definition, None));
                     (name, ItemKind::AssociatedType, &t.ident)
                 }
                 TraitItem::Macro(m) => {
@@ -932,8 +971,9 @@ impl Collector<'_> {
         }
         let definition = self.definer().trait_definition(item);
         self.define(&[&trait_name], ItemKind::Trait, definition);
-        for (name, kind, definition) in definitions {
+        for (name, kind, definition, value) in definitions {
             self.define(&[&trait_name, &name], kind, definition);
+            self.initialize(&[&trait_name, &name], kind, value);
         }
     }
 
@@ -975,10 +1015,20 @@ impl Collector<'_> {
         {
             self.blanket_impls(&segments, implemented);
         }
+        self.out.impls.push(Impl {
+            module: self.module.clone(),
+            self_ty: segments,
+            trait_path,
+            items: self.impl_members(item, of_trait),
+            literals: string_literals(item),
+        });
+    }
+
+    /// The items of the impl block `item`, of a trait when `of_trait`.
+    fn impl_members(&self, item: &syn::ItemImpl, of_trait: bool) -> Vec<ImplMember> {
         // A trait's items are as visible as the trait.
         let definer = self.definer();
-        let items = item
-            .items
+        item.items
             .iter()
             .filter_map(|impl_item| match impl_item {
                 ImplItem::Const(c) => Some((
@@ -986,6 +1036,7 @@ impl Collector<'_> {
                     ItemKind::AssociatedConst,
                     &c.vis,
                     None,
+                    Some(self.value(&c.eq_token, &c.semi_token)),
                     definer.impl_constant(c),
                 )),
                 ImplItem::Fn(f) => {
@@ -1002,6 +1053,7 @@ impl Collector<'_> {
                         ItemKind::Method,
                         &f.vis,
                         Some(signature),
+                        None,
                         definition,
                     ))
                 }
@@ -1009,6 +1061,7 @@ impl Collector<'_> {
                     &t.ident,
                     ItemKind::AssociatedType,
                     &t.vis,
+                    None,
                     None,
                     definer.alias(
                         &t.attrs,
@@ -1019,22 +1072,18 @@ impl Collector<'_> {
                 )),
                 _ => None,
             })
-            .map(|(ident, kind, vis, signature, definition)| ImplMember {
-                name: strip_raw(&ident.to_string()).to_owned(),
-                kind,
-                reach: impl_reach(of_trait, vis),
-                signature,
-                definition: Some(definition),
-                line: line(ident),
-            })
-            .collect();
-        self.out.impls.push(Impl {
-            module: self.module.clone(),
-            self_ty: segments,
-            trait_path,
-            items,
-            literals: string_literals(item),
-        });
+            .map(
+                |(ident, kind, vis, signature, value, definition)| ImplMember {
+                    name: strip_raw(&ident.to_string()).to_owned(),
+                    kind,
+                    reach: impl_reach(of_trait, vis),
+                    signature,
+                    value,
+                    definition: Some(definition),
+                    line: line(ident),
+                },
+            )
+            .collect()
     }
 
     /// Lends `owner` the members of the trait `trait_path` it implements and, when that is

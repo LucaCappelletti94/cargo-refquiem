@@ -1,4 +1,5 @@
-//! What the signature of a function says, and the words of it a range changed.
+//! What the signature of a function says, and the words of a signature or value a range
+//! changed.
 
 use ra_ap_rustc_lexer::is_id_continue;
 use serde::{Deserialize, Serialize};
@@ -110,13 +111,7 @@ fn differing(before: &str, after: &str, out: &mut HashSet<String>) {
     if before == after {
         return;
     }
-    let mut counts: HashMap<&str, isize> = HashMap::new();
-    for word in words(before) {
-        *counts.entry(word).or_default() += 1;
-    }
-    for word in words(after) {
-        *counts.entry(word).or_default() -= 1;
-    }
+    let counts = counts(before, after);
     let same = counts.values().all(|&count| count == 0);
     out.extend(
         counts
@@ -124,6 +119,33 @@ fn differing(before: &str, after: &str, out: &mut HashSet<String>) {
             .filter(|&(_, count)| same || count != 0)
             .map(|(word, _)| word.to_owned()),
     );
+}
+
+/// The words `before` holds more times than `after`, every word of `before` when it holds none
+/// more, as `[1, 2]` does beside `[1, 2, 3]`.
+pub(crate) fn dropped(before: &str, after: &str) -> HashSet<String> {
+    let counts = counts(before, after);
+    let mut out: HashSet<String> = counts
+        .into_iter()
+        .filter(|&(_, count)| count > 0)
+        .map(|(word, _)| word.to_owned())
+        .collect();
+    if out.is_empty() {
+        out.extend(words(before).map(str::to_owned));
+    }
+    out
+}
+
+/// How many more times `before` holds each word of either than `after` does.
+fn counts<'c>(before: &'c str, after: &'c str) -> HashMap<&'c str, isize> {
+    let mut counts: HashMap<&str, isize> = HashMap::new();
+    for word in words(before) {
+        *counts.entry(word).or_default() += 1;
+    }
+    for word in words(after) {
+        *counts.entry(word).or_default() -= 1;
+    }
+    counts
 }
 
 /// The words of `code`, its identifiers, keywords and numbers, without lifetimes and without
@@ -152,7 +174,7 @@ pub(crate) fn words(code: &str) -> impl Iterator<Item = &str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Resigned, words};
+    use super::{Resigned, dropped, words};
     use crate::parse::parse;
 
     /// What changes between the signatures of the functions `before` and `after` declare, its
@@ -217,6 +239,26 @@ mod tests {
             change("fn f(a: Vec<u8>)", "fn f(a: std::vec::Vec<u8>,)"),
             None
         );
+    }
+
+    #[test]
+    fn a_changed_value_drops_the_words_it_held_more() {
+        for (before, after, expected) in [
+            ("1", "2", vec!["1"]),
+            (
+                "std :: time :: Duration :: from_secs ( 30 )",
+                "std :: time :: Duration :: from_secs ( 60 )",
+                vec!["30"],
+            ),
+            ("1 << 4", "1 << 5", vec!["4"]),
+            ("[ 1 , 2 ]", "[ 1 , 2 , 3 ]", vec!["1", "2"]),
+            ("\"v1\"", "\"v2\"", vec!["v1"]),
+            ("", "1", vec![]),
+        ] {
+            let mut found: Vec<String> = dropped(before, after).into_iter().collect();
+            found.sort();
+            assert_eq!(found, expected, "{before} to {after}");
+        }
     }
 
     #[test]

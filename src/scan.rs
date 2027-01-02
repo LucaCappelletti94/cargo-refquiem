@@ -827,6 +827,7 @@ fn index_range(
             declared = Start {
                 definitions: std::mem::take(&mut index.definitions),
                 signatures: std::mem::take(&mut index.signatures),
+                values: std::mem::take(&mut index.values),
             };
         }
         *slot = Some(next);
@@ -1218,6 +1219,7 @@ fn find_mentions(
                     Seen::Nothing => false,
                     Seen::Beside(members) => sections.describe(path.start, item.path, members),
                     Seen::Resigned(change) => sections.speak(path, change),
+                    Seen::Revalued(words) => sections.state(path.start, words),
                     Seen::Changed => true,
                 }
             {
@@ -1246,6 +1248,7 @@ struct Sections<'r, 'm> {
     read: &'r text::Read,
     names: Option<HashMap<usize, HashSet<Spoken>>>,
     words: Option<HashMap<usize, HashSet<&'r str>>>,
+    prose: Option<HashMap<usize, HashSet<&'r str>>>,
 }
 
 impl<'r, 'm> Sections<'r, 'm> {
@@ -1258,6 +1261,7 @@ impl<'r, 'm> Sections<'r, 'm> {
             read,
             names: None,
             words: None,
+            prose: None,
         }
     }
 
@@ -1267,16 +1271,28 @@ impl<'r, 'm> Sections<'r, 'm> {
         if change.params && is_call(&self.source[path.end..], path.context.kind) {
             return true;
         }
+        self.spells(path.start, &change.words)
+    }
+
+    /// Whether the section holding offset `at` spells one of `words` in code.
+    fn spells(&mut self, at: usize, words: &HashSet<String>) -> bool {
         let (source, read) = (self.source, self.read);
-        self.words
-            .get_or_insert_with(|| section_words(source, read))
-            .get(&section(&read.sections, path.start))
-            .is_some_and(|words| {
-                change
-                    .words
-                    .iter()
-                    .any(|word| words.contains(word.as_str()))
-            })
+        let spelled = self
+            .words
+            .get_or_insert_with(|| section_words(source, read));
+        holds_any(spelled, section(&read.sections, at), words)
+    }
+
+    /// Whether the section holding offset `at` states a value holding one of `words`, in code
+    /// or in running text.
+    fn state(&mut self, at: usize, words: &HashSet<String>) -> bool {
+        let (source, read) = (self.source, self.read);
+        self.spells(at, words)
+            || holds_any(
+                self.prose.get_or_insert_with(|| prose_words(source, read)),
+                section(&read.sections, at),
+                words,
+            )
     }
 
     /// Whether the section holding offset `at` names enough `members` of `item` to describe
@@ -1366,6 +1382,30 @@ fn section_words<'r>(source: &'r str, read: &'r text::Read) -> HashMap<usize, Ha
             .extend(words.map(String::as_str));
     }
     spoken
+}
+
+/// The words each section of `source` spells in the running text of `read`, keyed by
+/// [`section`].
+fn prose_words<'r>(source: &'r str, read: &text::Read) -> HashMap<usize, HashSet<&'r str>> {
+    let mut spoken: HashMap<usize, HashSet<&str>> = HashMap::new();
+    for &(start, end) in &read.prose {
+        spoken
+            .entry(section(&read.sections, start))
+            .or_default()
+            .extend(signature::words(&source[start..end]));
+    }
+    spoken
+}
+
+/// Whether `section` of the words `spelled` keys by [`section`] holds one of `words`.
+fn holds_any(
+    spelled: &HashMap<usize, HashSet<&str>>,
+    section: usize,
+    words: &HashSet<String>,
+) -> bool {
+    spelled
+        .get(&section)
+        .is_some_and(|said| words.iter().any(|word| said.contains(word.as_str())))
 }
 
 /// The section of a file holding offset `at`, as the number of `sections` starting at or
